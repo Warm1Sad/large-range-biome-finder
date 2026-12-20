@@ -12,6 +12,8 @@ The scanner is compiled with a custom column sampler, a native search layer and
 the Cubiomes Minecraft Java 26.3 biome tables/generator sources.  The source
 of the pinned Cubiomes commit is available at:
   https://github.com/xpple/cubiomes/tree/c46948910da94c7a1cd4747ac1db78474dc1a531
+Local modification: biomenoise.c is compiled with BHF_263_ONLY to exclude
+non-26.3 biome tables from this DLL; see third_party/cubiomes/BHF_MODIFICATIONS.md.
 
 Chinese biome display names were checked against the official Minecraft Java
 26.3 zh_cn language resources. Minecraft is a trademark of Mojang Synergies AB.

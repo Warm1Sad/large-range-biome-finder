@@ -1,5 +1,6 @@
 #include "biomenoise.h"
 
+#ifndef BHF_263_ONLY
 #include "tables/btree18.h"
 #include "tables/btree192.h"
 #include "tables/btree19.h"
@@ -7,8 +8,11 @@
 #include "tables/btree21wd.h"
 #include "tables/btree215.h"
 #include "tables/btree262.h"
+#endif
 #include "tables/btree263.h"
+#ifndef BHF_263_ONLY
 #include "tables/btree264.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -1458,6 +1462,7 @@ int get_resulting_node(const uint64_t np[6], const BiomeTree *bt, int idx,
 ATTR(hot, flatten)
 int climateToBiome(int mc, const uint64_t np[6], uint64_t *dat)
 {
+#ifndef BHF_263_ONLY
     static const BiomeTree btree18 = {
         btree18_steps, &btree18_param[0][0], btree18_nodes, btree18_order,
         sizeof(btree18_nodes) / sizeof(uint64_t), MC_1_18
@@ -1486,17 +1491,25 @@ int climateToBiome(int mc, const uint64_t np[6], uint64_t *dat)
         btree262_steps, &btree262_param[0][0], btree262_nodes, btree262_order,
         sizeof(btree262_nodes) / sizeof(uint64_t), MC_26_2
     };
+#endif
     static const BiomeTree btree263 = {
         btree263_steps, &btree263_param[0][0], btree263_nodes, btree263_order,
         sizeof(btree263_nodes) / sizeof(uint64_t), MC_26_3
     };
+#ifndef BHF_263_ONLY
     static const BiomeTree btree264 = {
         btree264_steps, &btree264_param[0][0], btree264_nodes, btree264_order,
         sizeof(btree264_nodes) / sizeof(uint64_t), MC_26_4
     };
+#endif
 
     const BiomeTree *bt;
     int idx;
+#ifdef BHF_263_ONLY
+    // The application targets Minecraft Java 26.3 only.
+    (void)mc;
+    bt = &btree263;
+#else
     if (mc >= MC_26_4)
         bt = &btree264;
     else if (mc >= MC_26_3)
@@ -1515,6 +1528,7 @@ int climateToBiome(int mc, const uint64_t np[6], uint64_t *dat)
         bt = &btree192;
     else
         bt = &btree18;
+#endif
 
     if (dat)
     {

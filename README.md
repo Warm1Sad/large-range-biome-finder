@@ -120,7 +120,7 @@ java -jar "大范围群系查找器-1.2.0.jar"
 .\build.ps1 -JavaHome "C:\Program Files\Java\jdk-26.0.2.1" -Toolchain "C:\dev\w64devkit\bin"
 ```
 
-脚本会重新编译 `src/biomefinder` 的 Java 源码和 `native` + `third_party/cubiomes` 的原生扫描器，生成新的 `dist/大范围群系查找器-1.2.0.jar`。固定版本的 Cubiomes 源码已随仓库附带，不需要下载依赖。
+脚本会重新编译 `src/biomefinder` 的 Java 源码和 `native` + `third_party/cubiomes` 的原生扫描器，生成新的 `dist/大范围群系查找器-1.2.0.jar`。固定版本的 Cubiomes 源码已随仓库附带，不需要下载依赖。构建时使用 `BHF_263_ONLY` 只保留 26.3 群系表，避免把其他版本的无关数据表打进 DLL；具体说明见 [third_party/cubiomes/BHF_MODIFICATIONS.md](third_party/cubiomes/BHF_MODIFICATIONS.md)。
 
 ### 目录结构
 

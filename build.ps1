@@ -36,7 +36,7 @@ function Invoke-Native {
 
 # Keep the third_party C translation units on the baseline x86-64 codegen path;
 # this preserves the exact floating-point behavior of the pinned Cubiomes code.
-$cFlags = @("-std=c11", "-O3", "-fwrapv", "-DNDEBUG", "-D_WIN32", "-I$cubiomes")
+$cFlags = @("-std=c11", "-O3", "-fwrapv", "-DNDEBUG", "-D_WIN32", "-DBHF_263_ONLY", "-I$cubiomes")
 $cSources = @("generator.c", "layers.c", "biomenoise.c", "biomes.c", "noise.c", "terrainnoise.c", "util.c", "sin.c", "xrms.c")
 $objects = @()
 foreach ($name in $cSources) {
