@@ -1,0 +1,426 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include "generator.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <new>
+#include <thread>
+#include <vector>
+
+#define FINDER_EXPORT extern "C" __declspec(dllexport)
+
+extern "C" int biome263HintDepthRange(uint64_t hint, int64_t *lo, int64_t *hi);
+extern "C" int biome263HintContains(uint64_t hint, const uint64_t np[6]);
+extern "C" void biome263NNInit(void);
+extern "C" int climateToBiome263NN(const uint64_t np[6], uint64_t *hint);
+
+// Keep this layout in sync with NativeBridge.java.  It is returned through a
+// caller-supplied pointer, so there are no ownership or ABI string issues.
+struct NativeResult {
+    int64_t centerX;
+    int64_t centerZ;
+    int32_t chunkX;
+    int32_t chunkZ;
+    int32_t sideChunks;
+    int32_t reserved;
+};
+
+struct Finder {
+    uint64_t seed = 0;
+    int32_t minChunkX = 0;
+    int32_t minChunkZ = 0;
+    int32_t width = 0;   // chunks
+    int32_t height = 0;  // chunks
+    int32_t threads = 1;
+    int32_t topK = 20;
+    int32_t searchMode = 0; // 0 = all 16 columns, 1 = one-column centre prefilter (approximate)
+    int32_t dimension = 0;  // 0 = Overworld, 1 = Nether
+    uint8_t allowed[256]{};
+    std::atomic<int64_t> done{0};
+    std::atomic<int64_t> columnsTested{0};
+    std::atomic<int64_t> fullColumns{0};
+    std::atomic<int64_t> goodChunks{0};
+    std::atomic<int64_t> lookups{0};
+    int64_t total = 0;
+    std::atomic<bool> cancelled{false};
+    std::vector<uint8_t> good;
+    std::vector<uint8_t> originalGood;
+    std::vector<NativeResult> results;
+    int32_t status = -2; // -2 = not started
+};
+
+static int32_t sampleAt(const Generator* g, int32_t x4, int32_t y4, int32_t z4)
+{
+    return sampleBiomeNoise(&g->bn, nullptr, x4, y4, z4, nullptr, 0);
+}
+
+
+// A column of 96 independent sampleBiomeNoise() calls would recompute the
+// horizontal climate noises 96 times.  Minecraft only varies depth with y, so
+// compute those horizontal noises once and reproduce the exact arithmetic of
+// sampleBiomeNoise()/climateToBiome() for each of the 96 vertical samples.
+// tests/NativeEquivalenceTest checks every emitted id against Cubiomes'
+// untouched sampleBiomeNoise implementation.
+static inline float peaksAndValleysLocal(float weirdness)
+{
+    return -(std::fabs(std::fabs(weirdness) - 0.6666667F) - 0.33333334F) * 3.0F;
+}
+
+// Nether biomes (1.16+) depend on the two climate noises at x/z only;
+// getNetherBiome ignores y. One sample per 4x4 column is therefore the exact
+// full-height answer for the Nether.
+static bool columnGoodNether(const NetherNoise* nn, const uint8_t allowed[256],
+                             int32_t x4, int32_t z4, int64_t* lookupCount = nullptr)
+{
+    if (lookupCount) (*lookupCount)++;
+    int id = getNetherBiome(nn, x4, 0, z4, nullptr);
+    return id >= 0 && id < 256 && allowed[id];
+}
+
+static bool columnGoodFast(const BiomeNoise* bn, const uint8_t allowed[256], int32_t x, int32_t z,
+                           int32_t* dump = nullptr, int64_t* lookupCount = nullptr)
+{
+    double px = x, pz = z;
+    px += sampleDoublePerlin(&bn->climate[NP_SHIFT], x, 0, z) * 4.0;
+    pz += sampleDoublePerlin(&bn->climate[NP_SHIFT], z, x, 0) * 4.0;
+
+    float c = (float)sampleDoublePerlin(&bn->climate[NP_CONTINENTALNESS], px, 0, pz);
+    float e = (float)sampleDoublePerlin(&bn->climate[NP_EROSION], px, 0, pz);
+    float w = (float)sampleDoublePerlin(&bn->climate[NP_WEIRDNESS], px, 0, pz);
+    float h = (float)sampleDoublePerlin(&bn->climate[NP_HUMIDITY], px, 0, pz);
+    float t = (float)sampleDoublePerlin(&bn->climate[NP_TEMPERATURE], px, 0, pz);
+
+    float np_param[] = {c, e, peaksAndValleysLocal(w), w};
+    double off = getSpline(bn->sp, np_param) + 0.015F;
+
+    int64_t params[6];
+    params[0] = (int64_t)(10000.0F * t);
+    params[1] = (int64_t)(10000.0F * h);
+    params[2] = (int64_t)(10000.0F * c);
+    params[3] = (int64_t)(10000.0F * e);
+    params[5] = (int64_t)(10000.0F * w);
+
+    int64_t depthByY[96];
+    for (int i = 0; i < 96; ++i) {
+        int y = i - 16;
+        float d = 1.0 - (y * 4) / 128.0 - 83.0 / 160.0 + off;
+        depthByY[i] = (int64_t)(10000.0F * d);
+    }
+    uint64_t hint = 0;
+    if (dump) {
+        // Diagnostic mode: report every vertical id.
+        for (int i = 0; i < 96; ++i) {
+            params[4] = depthByY[i];
+            int id = climateToBiome263NN((const uint64_t*)params, &hint);
+            dump[i] = id;
+        }
+        return true;
+    }
+    // The vertical climate line is monotonic in depth. When a cached leaf is
+    // allowed and contains the current point, every following y whose depth
+    // stays inside the same leaf parameter box yields that same allowed id.
+    // Jump over that whole interval instead of evaluating each y separately.
+    int i = 0;
+    while (i < 96) {
+        params[4] = depthByY[i];
+        if (lookupCount) (*lookupCount)++;
+        int id = climateToBiome263NN((const uint64_t*)params, &hint);
+        if (id < 0 || id > 255 || !allowed[id]) return false;
+        if (!biome263HintContains(hint, (const uint64_t*)params)) {
+            // Nearest-leaf fallback returned a non-zero-distance candidate.
+            // Do not extrapolate it to neighbouring y values.
+            i++;
+            continue;
+        }
+        int64_t lo = 0, hi = 0;
+        if (!biome263HintDepthRange(hint, &lo, &hi)) return false;
+        i++;
+        while (i < 96 && depthByY[i] <= hi && depthByY[i] >= lo) i++;
+    }
+    return true;
+}
+
+FINDER_EXPORT const char* finder_abi_version()
+{
+    return "biome-finder-native/1";
+}
+
+FINDER_EXPORT Finder* finder_create(
+    int64_t seed,
+    int32_t minChunkX, int32_t minChunkZ,
+    int32_t width, int32_t height,
+    const uint8_t* allowed256,
+    int32_t topK,
+    int32_t threads,
+    int32_t mode,
+    int32_t dimension)
+{
+    if (!allowed256 || width <= 0 || height <= 0 || topK <= 0) return nullptr;
+    if ((int64_t)width * (int64_t)height > (int64_t)64 * 1024 * 1024) return nullptr;
+    if (minChunkX < -1875000 || minChunkZ < -1875000) return nullptr;
+    if ((int64_t)minChunkX + width > 1875000 || (int64_t)minChunkZ + height > 1875000) return nullptr;
+
+    Finder* f = new (std::nothrow) Finder();
+    if (!f) return nullptr;
+    f->seed = (uint64_t)seed;
+    f->minChunkX = minChunkX;
+    f->minChunkZ = minChunkZ;
+    f->width = width;
+    f->height = height;
+    f->topK = topK;
+    f->searchMode = std::max(0, std::min<int32_t>(mode, 16));
+    f->dimension = dimension == 1 ? 1 : 0;
+    std::memcpy(f->allowed, allowed256, 256);
+    unsigned hc = std::thread::hardware_concurrency();
+    if (hc == 0) hc = 1;
+    if (threads <= 0) threads = (int32_t)std::min<unsigned>(hc, 32u);
+    f->threads = std::max(1, std::min<int32_t>(threads, 64));
+    f->total = (int64_t)width * (int64_t)height;
+    f->good.assign((size_t)f->total, 0);
+    return f;
+}
+
+FINDER_EXPORT void finder_destroy(Finder* f)
+{
+    delete f;
+}
+
+FINDER_EXPORT void finder_cancel(Finder* f)
+{
+    if (f) f->cancelled.store(true, std::memory_order_relaxed);
+}
+
+FINDER_EXPORT double finder_progress(Finder* f)
+{
+    if (!f || f->total <= 0) return 0.0;
+    if (f->status == 0) return 1.0;
+    int64_t d = f->done.load(std::memory_order_relaxed);
+    double p = (double)d / (double)f->total;
+    if (p < 0.0) p = 0.0;
+    // Leave the last few percent for the maximal-square pass.
+    return std::min(p * 0.98, 0.98);
+}
+
+FINDER_EXPORT int32_t finder_result_count(Finder* f)
+{
+    return f ? (int32_t)f->results.size() : 0;
+}
+
+FINDER_EXPORT int32_t finder_get_result(Finder* f, int32_t index, NativeResult* out)
+{
+    if (!f || !out || index < 0 || index >= (int32_t)f->results.size()) return 0;
+    *out = f->results[(size_t)index];
+    return 1;
+}
+
+FINDER_EXPORT int32_t finder_get_original_good(Finder* f, uint8_t* out)
+{
+    if (!f || !out || f->originalGood.size() != (size_t)f->total) return 0;
+    std::memcpy(out, f->originalGood.data(), f->originalGood.size());
+    return 1;
+}
+
+FINDER_EXPORT int32_t finder_run(Finder* f)
+{
+    if (!f) return -1;
+    biome263NNInit();
+    if (f->status != -2) return f->status;
+    if (f->cancelled.load(std::memory_order_relaxed)) {
+        f->status = 1;
+        return f->status;
+    }
+
+    const int32_t W = f->width;
+    const int32_t H = f->height;
+    bool allAllowed = true;
+    for (int i = 0; i < 256; ++i) {
+        if (!f->allowed[i]) {
+            allAllowed = false;
+            break;
+        }
+    }
+
+    if (allAllowed) {
+        std::fill(f->good.begin(), f->good.end(), (uint8_t)1);
+        f->done.store(f->total, std::memory_order_relaxed);
+    } else {
+        std::atomic<int32_t> next{0};
+        const int32_t batch = 8;
+        auto worker = [&]() {
+            Generator gen;
+            setupGenerator(&gen, MC_26_3, 0);
+            applySeed(&gen, f->dimension == 1 ? DIM_NETHER : DIM_OVERWORLD, f->seed);
+            int64_t localLookups = 0;
+            // The two interior columns are the most representative and usually
+            // reject a non-matching chunk first.  All sixteen are still tested.
+            static const int32_t colOrder[16][2] = {
+                {1,1},{2,2},{1,2},{2,1},{0,0},{1,0},{2,0},{3,0},
+                {0,1},{3,1},{0,2},{3,2},{0,3},{1,3},{2,3},{3,3}
+            };
+            // 0 is the standard 16-column check; 1..16 directly selects how
+            // many of the interior-first sample columns form the prefilter.
+            const int columnLimit = f->searchMode >= 1 ? std::min(f->searchMode, 16) : 16;
+            for (;;) {
+                int32_t begin = next.fetch_add(batch, std::memory_order_relaxed);
+                if (begin >= (int32_t)f->total) break;
+                int32_t end = std::min<int32_t>(begin + batch, (int32_t)f->total);
+                for (int32_t idx = begin; idx < end; ++idx) {
+                    if (f->cancelled.load(std::memory_order_relaxed)) return;
+                    int32_t cz = idx / W;
+                    int32_t cx = idx - cz * W;
+                    int32_t bx = f->minChunkX + cx;
+                    int32_t bz = f->minChunkZ + cz;
+                    bool ok = true;
+                    for (int ci = 0; ci < columnLimit; ++ci) {
+                        const auto& c = colOrder[ci];
+                        int32_t x4 = bx * 4 + c[0];
+                        int32_t z4 = bz * 4 + c[1];
+                        f->columnsTested.fetch_add(1, std::memory_order_relaxed);
+                        bool cg = f->dimension == 1
+                            ? columnGoodNether(&gen.nn, f->allowed, x4, z4, &localLookups)
+                            : columnGoodFast(&gen.bn, f->allowed, x4, z4, nullptr, &localLookups);
+                        if (cg) f->fullColumns.fetch_add(1, std::memory_order_relaxed);
+                        if (!cg) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    f->good[(size_t)idx] = ok ? (uint8_t)1 : (uint8_t)0;
+                    if (ok) f->goodChunks.fetch_add(1, std::memory_order_relaxed);
+                    f->done.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            f->lookups.fetch_add(localLookups, std::memory_order_relaxed);
+        };
+
+        int32_t nt = std::max(1, std::min(f->threads, (int32_t)f->total));
+        std::vector<std::thread> pool;
+        pool.reserve((size_t)nt - 1);
+        for (int32_t i = 1; i < nt; ++i) {
+            try {
+                pool.emplace_back(worker);
+            } catch (...) {
+                break;
+            }
+        }
+        worker();
+        for (auto& th : pool) th.join();
+        if (f->cancelled.load(std::memory_order_relaxed)) {
+            f->status = 1;
+            return f->status;
+        }
+    }
+
+    f->originalGood = f->good;
+    // Repeated maximal-square DP.  After selecting a square, all its chunks
+    // are excluded, which gives the requested greedy, non-overlapping list.
+    std::vector<int32_t> prev(W + 1, 0), cur(W + 1, 0);
+    for (int32_t rank = 0; rank < f->topK; ++rank) {
+        if (f->cancelled.load(std::memory_order_relaxed)) {
+            f->status = 1;
+            return f->status;
+        }
+        std::fill(prev.begin(), prev.end(), 0);
+        int32_t best = 0, bestX = 0, bestZ = 0;
+        for (int32_t z = 0; z < H; ++z) {
+            cur[0] = 0;
+            size_t row = (size_t)z * W;
+            for (int32_t x = 0; x < W; ++x) {
+                if (f->good[row + x]) {
+                    int32_t a = prev[x + 1];
+                    int32_t b = cur[x];
+                    int32_t c = prev[x];
+                    int32_t v = 1 + std::min(a, std::min(b, c));
+                    cur[x + 1] = v;
+                    if (v > best) {
+                        best = v;
+                        // Scanning in z-major/x-minor order makes this the
+                        // topmost and then leftmost square for equal sides.
+                        bestX = x - v + 1;
+                        bestZ = z - v + 1;
+                    }
+                } else {
+                    cur[x + 1] = 0;
+                }
+            }
+            prev.swap(cur);
+        }
+        if (best <= 0) break;
+        for (int32_t dz = 0; dz < best; ++dz) {
+            std::fill(&f->good[(size_t)(bestZ + dz) * W + bestX],
+                      &f->good[(size_t)(bestZ + dz) * W + bestX] + best,
+                      (uint8_t)0);
+        }
+        int32_t bx = f->minChunkX + bestX;
+        int32_t bz = f->minChunkZ + bestZ;
+        NativeResult r{};
+        r.chunkX = bx;
+        r.chunkZ = bz;
+        r.sideChunks = best;
+        // Geometric centre of the square: for odd sides this is the centre of
+        // the central chunk; for even sides it is the four-chunk corner.
+        r.centerX = (int64_t)bx * 16 + (int64_t)best * 8;
+        r.centerZ = (int64_t)bz * 16 + (int64_t)best * 8;
+        f->results.push_back(r);
+    }
+    f->done.store(f->total, std::memory_order_relaxed);
+    f->status = 0;
+    return f->status;
+}
+
+// Small diagnostic surface used by the automated equivalence tests.
+FINDER_EXPORT int32_t finder_sample_biome(int64_t seed, int32_t x4, int32_t y4, int32_t z4)
+{
+    Generator gen;
+    setupGenerator(&gen, MC_26_3, 0);
+    applySeed(&gen, DIM_OVERWORLD, (uint64_t)seed);
+    return sampleAt(&gen, x4, y4, z4);
+}
+
+FINDER_EXPORT int32_t finder_sample_nether_biome(int64_t seed, int32_t x4, int32_t z4)
+{
+    Generator gen;
+    setupGenerator(&gen, MC_26_3, 0);
+    applySeed(&gen, DIM_NETHER, (uint64_t)seed);
+    return getNetherBiome(&gen.nn, x4, 0, z4, nullptr);
+}
+
+FINDER_EXPORT int32_t finder_column_good(
+    int64_t seed, int32_t x4, int32_t z4, const uint8_t* allowed256)
+{
+    if (!allowed256) return 0;
+    biome263NNInit();
+    Generator gen;
+    setupGenerator(&gen, MC_26_3, 0);
+    applySeed(&gen, DIM_OVERWORLD, (uint64_t)seed);
+    return columnGoodFast(&gen.bn, allowed256, x4, z4) ? 1 : 0;
+}
+
+FINDER_EXPORT int32_t finder_debug_stats(Finder* f, int64_t* out)
+{
+    if (!f || !out) return 0;
+    out[0] = f->columnsTested.load(std::memory_order_relaxed);
+    out[1] = f->fullColumns.load(std::memory_order_relaxed);
+    out[2] = f->goodChunks.load(std::memory_order_relaxed);
+    out[3] = f->total;
+    out[4] = f->lookups.load(std::memory_order_relaxed);
+    return 1;
+}
+
+FINDER_EXPORT int32_t finder_column_dump(int64_t seed, int32_t x4, int32_t z4, int32_t* out96)
+{
+    if (!out96) return 0;
+    biome263NNInit();
+    Generator gen;
+    setupGenerator(&gen, MC_26_3, 0);
+    applySeed(&gen, DIM_OVERWORLD, (uint64_t)seed);
+    static const uint8_t allowAll[256] = {0};
+    columnGoodFast(&gen.bn, allowAll, x4, z4, out96);
+    return 1;
+}

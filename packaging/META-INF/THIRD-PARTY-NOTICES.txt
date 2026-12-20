@@ -1,0 +1,21 @@
+Large Range Biome Finder 1.2.0
+=========================
+
+This executable JAR embeds a native Windows x64 scanner built from:
+
+  Cubiomes (xpple fork), commit c46948910da94c7a1cd4747ac1db78474dc1a531
+  https://github.com/xpple/cubiomes
+  Copyright (c) 2020 Cubitect and Cubiomes contributors
+  License: MIT (full text in META-INF/LICENSE-Cubiomes.txt)
+
+The scanner is compiled with a custom column sampler, a native search layer and
+the Cubiomes Minecraft Java 26.3 biome tables/generator sources.  The source
+of the pinned Cubiomes commit is available at:
+  https://github.com/xpple/cubiomes/tree/c46948910da94c7a1cd4747ac1db78474dc1a531
+
+Chinese biome display names were checked against the official Minecraft Java
+26.3 zh_cn language resources. Minecraft is a trademark of Mojang Synergies AB.
+This tool is an unofficial, offline seed-analysis utility and is not affiliated
+with Mojang or Microsoft.
+
+The native DLL links only against Windows system DLLs (KERNEL32.dll, msvcrt.dll).
