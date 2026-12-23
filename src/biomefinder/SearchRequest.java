@@ -7,7 +7,8 @@ import java.util.Set;
 final class SearchRequest {
     static final long MAX_BLOCK_COORD = 29_999_984L;
     static final int MAX_CHUNK_COORD = 1_874_999;
-    static final long MAX_SCAN_CHUNKS = 16_000_000L;
+    /** Native keeps one byte per chunk up to this size; larger scans stream rows with bounded memory. */
+    static final long IN_MEMORY_SCAN_CHUNKS = 128_000_000L;
     static final int MAX_RESULTS = 500;
 
     static final class InputException extends Exception {
@@ -85,11 +86,6 @@ final class SearchRequest {
         }
         long width = maxCx - minCx + 1;
         long height = maxCz - minCz + 1;
-        long cells = width * height;
-        if (cells > MAX_SCAN_CHUNKS) {
-            throw new InputException("range", "范围包含 " + Theme.fmt(cells) + " 个区块，超过当前上限 "
-                + Theme.fmt(MAX_SCAN_CHUNKS) + " 个区块。请缩小搜索范围。");
-        }
 
         if (!excludeMode && selected.isEmpty())
             throw new InputException("biomes", "「只允许所选群系」模式至少需要勾选一个群系。");

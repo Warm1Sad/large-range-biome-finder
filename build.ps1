@@ -10,7 +10,7 @@ $classes = Join-Path $build "classes"
 $nativeOut = Join-Path $build "native"
 $cubiomes = Join-Path $root "third_party\cubiomes"
 $dist = Join-Path $root "dist"
-$jarName = "大范围群系查找器-1.2.0.jar"
+$jarName = "大范围群系查找器-1.3.0.jar"
 
 if ($JavaHome) {
     $javac = Join-Path $JavaHome "bin\javac.exe"

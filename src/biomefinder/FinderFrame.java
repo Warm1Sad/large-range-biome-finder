@@ -22,7 +22,7 @@ import java.util.List;
  * Swing itself only does parsing, presentation, clipboard and cancellation.
  */
 final class FinderFrame extends JFrame {
-    static final String VERSION = "1.2.0";
+    static final String VERSION = "1.3.0";
     // HTML width is given in CSS pixels, which Swing's HTML renderer scales
     // relative to the UI font. 306 yields ~410 device pixels on this Metal UI
     // and keeps all wrapped labels inside the fixed 472 px settings column.
@@ -834,18 +834,38 @@ final class FinderFrame extends JFrame {
                 return;
             }
             long w = maxCx - minCx + 1, h = maxCz - minCz + 1, cells = w * h;
-            if (cells > SearchRequest.MAX_SCAN_CHUNKS) {
-                rangeInfoLabel.setText("<html><body style='width:" + WRAP_PX + "px'><font color='#ffc764'>有效搜索区 " + w + " × " + h
-                    + " 区块 · 超过上限 " + Theme.fmt(SearchRequest.MAX_SCAN_CHUNKS) + "，请缩小范围</font></body></html>");
-                return;
+            String largeNote = "";
+            if (cells > 16_000_000L) {
+                if (dimension == 0) {
+                    // Very rough throughput from 16-thread reference runs, shown
+                    // only to set expectations. Live ETA is computed from actual
+                    // progress once the scan starts.
+                    largeNote = " · 粗估标准 " + roughDuration(cells / 12_000L)
+                        + " / 极速 " + roughDuration(cells / 165_000L);
+                } else {
+                    largeNote = " · 地狱大范围，耗时会明显增加";
+                }
+                if (cells > SearchRequest.IN_MEMORY_SCAN_CHUNKS) largeNote += " · 低内存流式扫描";
             }
-            rangeInfoLabel.setToolTipText("仅统计完整落入所填范围的区块。每个候选空置域也必须完整位于这个有效搜索区内。");
+            rangeInfoLabel.setToolTipText("<html>仅统计完整落入所填范围的区块。每个候选空置域也必须完整位于这个有效搜索区内。<br>"
+                + "搜索范围只受 Minecraft 世界边界限制（方块 ±29,999,984 / 区块 ±1,874,999）。<br>"
+                + "大范围耗时按参考机器吞吐粗略估计；实际以运行中的进度和 ETA 为准。</html>");
             rangeInfoLabel.setText("<html><body style='width:" + WRAP_PX + "px'>有效区：X <b>" + minCx + "…" + maxCx + "</b> · Z <b>"
-                + minCz + "…" + maxCz + "</b> · <b>" + w + " × " + h + "</b> 区块（" + Theme.fmt(cells) + "）</body></html>");
+                + minCz + "…" + maxCz + "</b> · <b>" + w + " × " + h + "</b> 区块（" + Theme.fmt(cells) + "）"
+                + largeNote + "</body></html>");
             rangeInfoLabel.setForeground(Theme.MUTED);
         } catch (SearchRequest.InputException ex) {
             rangeInfoLabel.setText("<html><body style='width:" + WRAP_PX + "px'><font color='#ff7e91'>请填写有效的整数范围</font></body></html>");
         }
+    }
+
+    private static String roughDuration(long seconds) {
+        seconds = Math.max(1, seconds);
+        if (seconds < 90) return seconds + "秒";
+        if (seconds < 3600) return Math.max(1, Math.round(seconds / 60.0)) + "分钟";
+        if (seconds < 86_400) return String.format(Locale.ROOT, "%.1f小时", seconds / 3600.0);
+        if (seconds < 31_557_600) return String.format(Locale.ROOT, "%.1f天", seconds / 86_400.0);
+        return String.format(Locale.ROOT, "%.1f年", seconds / 31_557_600.0);
     }
 
     private void updateBiomeLabels() {
@@ -988,9 +1008,16 @@ final class FinderFrame extends JFrame {
         progressTimer.start();
         searchStartNanos = System.nanoTime();
         boolean large = (long) request.chunksX * request.chunksZ > 500_000L;
+        boolean veryLarge = (long) request.chunksX * request.chunksZ > SearchRequest.IN_MEMORY_SCAN_CHUNKS;
         if (turbo) {
-            setStatus(nether ? "地狱极速预筛中…只检查每区块中心列（下界群系不分高度），可随时停止"
-                : "极速预筛中…只检查每区块中心列与全高度群系，可随时停止", Theme.TEXT_SOFT);
+            setStatus(veryLarge
+                ? "超大范围低内存流式扫描中…" + (nether ? "只检查每区块中心列（下界群系不分高度）" : "只检查每区块中心列与全高度群系")
+                    + "，可能耗时很久，可随时停止"
+                : (nether ? "地狱极速预筛中…只检查每区块中心列（下界群系不分高度），可随时停止"
+                    : "极速预筛中…只检查每区块中心列与全高度群系，可随时停止"), Theme.TEXT_SOFT);
+        } else if (veryLarge) {
+            setStatus("超大范围低内存流式扫描中…正在逐行检查" + (nether ? "下界群系" : "全高度群系")
+                + "，可能耗时很久，可随时停止", Theme.TEXT_SOFT);
         } else if (nether) {
             setStatus(large ? "地狱大范围扫描中…正在检查 4×4 列的下界群系，可随时停止"
                 : "正在扫描地狱群系并寻找最大正方形…", Theme.TEXT_SOFT);

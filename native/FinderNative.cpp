@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -48,11 +49,24 @@ struct Finder {
     std::atomic<int64_t> goodChunks{0};
     std::atomic<int64_t> lookups{0};
     int64_t total = 0;
+    bool streaming = false; // large ranges: row-streaming maximal-square passes, O(width) memory
+    std::atomic<int32_t> streamPass{0};
+    std::atomic<int64_t> doneInPass{0};
     std::atomic<bool> cancelled{false};
     std::vector<uint8_t> good;
     std::vector<uint8_t> originalGood;
     std::vector<NativeResult> results;
     int32_t status = -2; // -2 = not started
+};
+
+static constexpr int64_t IN_MEMORY_CHUNK_LIMIT = 128LL * 1024 * 1024;
+static constexpr int64_t ORIGINAL_GOOD_LIMIT = 8LL * 1024 * 1024;
+
+// The two interior columns are the most representative and usually reject a
+// non-matching chunk first. All sixteen are still tested in standard mode.
+static const int32_t kColOrder[16][2] = {
+    {1,1},{2,2},{1,2},{2,1},{0,0},{1,0},{2,0},{3,0},
+    {0,1},{3,1},{0,2},{3,2},{0,3},{1,3},{2,3},{3,3}
 };
 
 static int32_t sampleAt(const Generator* g, int32_t x4, int32_t y4, int32_t z4)
@@ -162,7 +176,6 @@ FINDER_EXPORT Finder* finder_create(
     int32_t dimension)
 {
     if (!allowed256 || width <= 0 || height <= 0 || topK <= 0) return nullptr;
-    if ((int64_t)width * (int64_t)height > (int64_t)64 * 1024 * 1024) return nullptr;
     if (minChunkX < -1875000 || minChunkZ < -1875000) return nullptr;
     if ((int64_t)minChunkX + width > 1875000 || (int64_t)minChunkZ + height > 1875000) return nullptr;
 
@@ -182,7 +195,12 @@ FINDER_EXPORT Finder* finder_create(
     if (threads <= 0) threads = (int32_t)std::min<unsigned>(hc, 32u);
     f->threads = std::max(1, std::min<int32_t>(threads, 64));
     f->total = (int64_t)width * (int64_t)height;
-    f->good.assign((size_t)f->total, 0);
+    // Up to 128 MiB of chunk flags stays in RAM for fast parallel scanning and
+    // repeated DP passes. Larger ranges (up to the full world border) use a
+    // bounded row-streaming fallback instead of refusing the search or trying
+    // to allocate terabytes. BIOME_FINDER_FORCE_STREAM is a test hook.
+    f->streaming = f->total > IN_MEMORY_CHUNK_LIMIT || std::getenv("BIOME_FINDER_FORCE_STREAM") != nullptr;
+    if (!f->streaming) f->good.assign((size_t)f->total, 0);
     return f;
 }
 
@@ -200,6 +218,12 @@ FINDER_EXPORT double finder_progress(Finder* f)
 {
     if (!f || f->total <= 0) return 0.0;
     if (f->status == 0) return 1.0;
+    if (f->streaming) {
+        double frac = (double)f->doneInPass.load(std::memory_order_relaxed) / (double)f->total;
+        frac = std::max(0.0, std::min(1.0, frac));
+        double p = ((double)f->streamPass.load(std::memory_order_relaxed) + frac * 0.98) / (double)std::max(1, f->topK);
+        return std::min(p, 0.98);
+    }
     int64_t d = f->done.load(std::memory_order_relaxed);
     double p = (double)d / (double)f->total;
     if (p < 0.0) p = 0.0;
@@ -226,6 +250,132 @@ FINDER_EXPORT int32_t finder_get_original_good(Finder* f, uint8_t* out)
     return 1;
 }
 
+// Evaluates one chunk using the selected mode and updates the scan counters.
+static bool evaluateChunk(Finder* f, Generator* gen, int32_t bx, int32_t bz,
+                          int32_t columnLimit, int64_t* localLookups)
+{
+    for (int ci = 0; ci < columnLimit; ++ci) {
+        const auto& c = kColOrder[ci];
+        int32_t x4 = bx * 4 + c[0];
+        int32_t z4 = bz * 4 + c[1];
+        f->columnsTested.fetch_add(1, std::memory_order_relaxed);
+        bool cg = f->dimension == 1
+            ? columnGoodNether(&gen->nn, f->allowed, x4, z4, localLookups)
+            : columnGoodFast(&gen->bn, f->allowed, x4, z4, nullptr, localLookups);
+        if (cg) f->fullColumns.fetch_add(1, std::memory_order_relaxed);
+        if (!cg) return false;
+    }
+    f->goodChunks.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+static NativeResult makeResult(Finder* f, int32_t bestX, int32_t bestZ, int32_t best)
+{
+    int32_t bx = f->minChunkX + bestX;
+    int32_t bz = f->minChunkZ + bestZ;
+    NativeResult r{};
+    r.chunkX = bx;
+    r.chunkZ = bz;
+    r.sideChunks = best;
+    // Geometric centre of the square: for odd sides this is the centre of
+    // the central chunk; for even sides it is the four-chunk corner.
+    r.centerX = (int64_t)bx * 16 + (int64_t)best * 8;
+    r.centerZ = (int64_t)bz * 16 + (int64_t)best * 8;
+    return r;
+}
+
+// Bounded-memory fallback for ranges above IN_MEMORY_CHUNK_LIMIT.
+//
+// Each greedy maximal-square pass streams rows and computes the DP on the fly,
+// using O(width) memory. Previously selected squares are treated as blocked
+// on later passes. This is deliberately single-threaded: ranges reaching this
+// path are enormous, and the goal is to remain correct and usable at world
+// border scale without a fixed grid allocation. The ordinary in-memory path
+// remains fully multi-threaded.
+static int32_t runStreaming(Finder* f)
+{
+    const int32_t W = f->width;
+    const int32_t H = f->height;
+    const int32_t columnLimit = f->searchMode >= 1 ? std::min(f->searchMode, 16) : 16;
+    bool allAllowed = true;
+    for (int i = 0; i < 256; ++i) {
+        if (!f->allowed[i]) {
+            allAllowed = false;
+            break;
+        }
+    }
+
+    std::vector<int32_t> prev((size_t)W + 1, 0), cur((size_t)W + 1, 0);
+    std::vector<uint8_t> blockedRow((size_t)W, 0);
+    Generator gen;
+    if (!allAllowed) {
+        setupGenerator(&gen, MC_26_3, 0);
+        applySeed(&gen, f->dimension == 1 ? DIM_NETHER : DIM_OVERWORLD, f->seed);
+    }
+
+    for (int32_t rank = 0; rank < f->topK; ++rank) {
+        if (f->cancelled.load(std::memory_order_relaxed)) {
+            f->status = 1;
+            return f->status;
+        }
+        f->streamPass.store(rank, std::memory_order_relaxed);
+        f->doneInPass.store(0, std::memory_order_relaxed);
+        std::fill(prev.begin(), prev.end(), 0);
+        int32_t best = 0, bestX = 0, bestZ = 0;
+        int64_t localLookups = 0;
+
+        for (int32_t z = 0; z < H; ++z) {
+            if ((z & 63) == 0 && f->cancelled.load(std::memory_order_relaxed)) {
+                f->status = 1;
+                return f->status;
+            }
+            bool hasBlocked = !f->results.empty();
+            if (hasBlocked) {
+                std::fill(blockedRow.begin(), blockedRow.end(), (uint8_t)0);
+                for (const NativeResult& r : f->results) {
+                    int32_t r0 = r.chunkZ - f->minChunkZ;
+                    if (z < r0 || z >= r0 + r.sideChunks) continue;
+                    int32_t x0 = r.chunkX - f->minChunkX;
+                    std::fill(blockedRow.begin() + x0, blockedRow.begin() + x0 + r.sideChunks, (uint8_t)1);
+                }
+            }
+            cur[0] = 0;
+            for (int32_t x = 0; x < W; ++x) {
+                if ((x & 4095) == 0 && f->cancelled.load(std::memory_order_relaxed)) {
+                    f->status = 1;
+                    return f->status;
+                }
+                bool good = !hasBlocked || !blockedRow[(size_t)x];
+                if (good && !allAllowed) {
+                    good = evaluateChunk(f, &gen, f->minChunkX + x, f->minChunkZ + z, columnLimit, &localLookups);
+                }
+                if (good) {
+                    int32_t a = prev[(size_t)x + 1];
+                    int32_t b = cur[(size_t)x];
+                    int32_t c = prev[(size_t)x];
+                    int32_t v = 1 + std::min(a, std::min(b, c));
+                    cur[(size_t)x + 1] = v;
+                    if (v > best) {
+                        best = v;
+                        bestX = x - v + 1;
+                        bestZ = z - v + 1;
+                    }
+                } else {
+                    cur[(size_t)x + 1] = 0;
+                }
+            }
+            prev.swap(cur);
+            f->doneInPass.store((int64_t)(z + 1) * (int64_t)W, std::memory_order_relaxed);
+        }
+        f->lookups.fetch_add(localLookups, std::memory_order_relaxed);
+        if (best <= 0) break;
+        f->results.push_back(makeResult(f, bestX, bestZ, best));
+    }
+    f->done.store(f->total, std::memory_order_relaxed);
+    f->status = 0;
+    return f->status;
+}
+
 FINDER_EXPORT int32_t finder_run(Finder* f)
 {
     if (!f) return -1;
@@ -235,6 +385,7 @@ FINDER_EXPORT int32_t finder_run(Finder* f)
         f->status = 1;
         return f->status;
     }
+    if (f->streaming) return runStreaming(f);
 
     const int32_t W = f->width;
     const int32_t H = f->height;
@@ -257,12 +408,6 @@ FINDER_EXPORT int32_t finder_run(Finder* f)
             setupGenerator(&gen, MC_26_3, 0);
             applySeed(&gen, f->dimension == 1 ? DIM_NETHER : DIM_OVERWORLD, f->seed);
             int64_t localLookups = 0;
-            // The two interior columns are the most representative and usually
-            // reject a non-matching chunk first.  All sixteen are still tested.
-            static const int32_t colOrder[16][2] = {
-                {1,1},{2,2},{1,2},{2,1},{0,0},{1,0},{2,0},{3,0},
-                {0,1},{3,1},{0,2},{3,2},{0,3},{1,3},{2,3},{3,3}
-            };
             // 0 is the standard 16-column check; 1..16 directly selects how
             // many of the interior-first sample columns form the prefilter.
             const int columnLimit = f->searchMode >= 1 ? std::min(f->searchMode, 16) : 16;
@@ -276,23 +421,8 @@ FINDER_EXPORT int32_t finder_run(Finder* f)
                     int32_t cx = idx - cz * W;
                     int32_t bx = f->minChunkX + cx;
                     int32_t bz = f->minChunkZ + cz;
-                    bool ok = true;
-                    for (int ci = 0; ci < columnLimit; ++ci) {
-                        const auto& c = colOrder[ci];
-                        int32_t x4 = bx * 4 + c[0];
-                        int32_t z4 = bz * 4 + c[1];
-                        f->columnsTested.fetch_add(1, std::memory_order_relaxed);
-                        bool cg = f->dimension == 1
-                            ? columnGoodNether(&gen.nn, f->allowed, x4, z4, &localLookups)
-                            : columnGoodFast(&gen.bn, f->allowed, x4, z4, nullptr, &localLookups);
-                        if (cg) f->fullColumns.fetch_add(1, std::memory_order_relaxed);
-                        if (!cg) {
-                            ok = false;
-                            break;
-                        }
-                    }
+                    bool ok = evaluateChunk(f, &gen, bx, bz, columnLimit, &localLookups);
                     f->good[(size_t)idx] = ok ? (uint8_t)1 : (uint8_t)0;
-                    if (ok) f->goodChunks.fetch_add(1, std::memory_order_relaxed);
                     f->done.fetch_add(1, std::memory_order_relaxed);
                 }
             }
@@ -317,7 +447,7 @@ FINDER_EXPORT int32_t finder_run(Finder* f)
         }
     }
 
-    f->originalGood = f->good;
+    if (f->total <= ORIGINAL_GOOD_LIMIT) f->originalGood = f->good;
     // Repeated maximal-square DP.  After selecting a square, all its chunks
     // are excluded, which gives the requested greedy, non-overlapping list.
     std::vector<int32_t> prev(W + 1, 0), cur(W + 1, 0);
@@ -357,17 +487,7 @@ FINDER_EXPORT int32_t finder_run(Finder* f)
                       &f->good[(size_t)(bestZ + dz) * W + bestX] + best,
                       (uint8_t)0);
         }
-        int32_t bx = f->minChunkX + bestX;
-        int32_t bz = f->minChunkZ + bestZ;
-        NativeResult r{};
-        r.chunkX = bx;
-        r.chunkZ = bz;
-        r.sideChunks = best;
-        // Geometric centre of the square: for odd sides this is the centre of
-        // the central chunk; for even sides it is the four-chunk corner.
-        r.centerX = (int64_t)bx * 16 + (int64_t)best * 8;
-        r.centerZ = (int64_t)bz * 16 + (int64_t)best * 8;
-        f->results.push_back(r);
+        f->results.push_back(makeResult(f, bestX, bestZ, best));
     }
     f->done.store(f->total, std::memory_order_relaxed);
     f->status = 0;
