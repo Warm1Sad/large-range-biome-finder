@@ -28,11 +28,13 @@ final class SearchRequest {
     final int chunksX;
     final int chunksZ;
     final boolean excludeMode;
+    final boolean avoidSlimes;
     final Set<Integer> selected;
     final byte[] allowed;
 
     private SearchRequest(long seed, int targetSide, int topK, int tpY, int minChunkX, int minChunkZ,
-                          int chunksX, int chunksZ, boolean excludeMode, Set<Integer> selected, byte[] allowed) {
+                          int chunksX, int chunksZ, boolean excludeMode, boolean avoidSlimes,
+                          Set<Integer> selected, byte[] allowed) {
         this.seed = seed;
         this.targetSide = targetSide;
         this.topK = topK;
@@ -42,6 +44,7 @@ final class SearchRequest {
         this.chunksX = chunksX;
         this.chunksZ = chunksZ;
         this.excludeMode = excludeMode;
+        this.avoidSlimes = avoidSlimes;
         this.selected = Set.copyOf(selected);
         this.allowed = allowed;
     }
@@ -49,6 +52,14 @@ final class SearchRequest {
     static SearchRequest parse(String seedText, String targetText, String topKText, String tpYText,
                                String xMinText, String zMinText, String xMaxText, String zMaxText,
                                boolean chunkUnits, boolean excludeMode, Set<Integer> selected)
+            throws InputException {
+        return parse(seedText, targetText, topKText, tpYText, xMinText, zMinText, xMaxText, zMaxText,
+            chunkUnits, excludeMode, selected, false);
+    }
+
+    static SearchRequest parse(String seedText, String targetText, String topKText, String tpYText,
+                               String xMinText, String zMinText, String xMaxText, String zMaxText,
+                               boolean chunkUnits, boolean excludeMode, Set<Integer> selected, boolean avoidSlimes)
             throws InputException {
         long seed = parseSeed(seedText);
         int target = parseInt(targetText, "target", "目标边长", 1, 1_000_000);
@@ -92,7 +103,7 @@ final class SearchRequest {
 
         byte[] allowed = BiomeCatalog.allowedMask(excludeMode, selected);
         return new SearchRequest(seed, target, topK, tpY, (int) minCx, (int) minCz,
-            (int) width, (int) height, excludeMode, selected, allowed);
+            (int) width, (int) height, excludeMode, avoidSlimes, selected, allowed);
     }
 
     static long parseSeed(String text) throws InputException {

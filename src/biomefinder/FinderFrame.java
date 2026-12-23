@@ -22,7 +22,7 @@ import java.util.List;
  * Swing itself only does parsing, presentation, clipboard and cancellation.
  */
 final class FinderFrame extends JFrame {
-    static final String VERSION = "1.3.0";
+    static final String VERSION = "1.4.0";
     // HTML width is given in CSS pixels, which Swing's HTML renderer scales
     // relative to the UI font. 306 yields ~410 device pixels on this Metal UI
     // and keeps all wrapped labels inside the fixed 472 px settings column.
@@ -41,6 +41,7 @@ final class FinderFrame extends JFrame {
     private final Components.SegmentedControl unitSeg = new Components.SegmentedControl("格数 · 方块坐标", "区块坐标");
     private final Components.SegmentedControl dimensionSeg = new Components.SegmentedControl("主世界", "地狱（下界）");
     private final Components.SegmentedControl modeSeg = new Components.SegmentedControl("只包含所选群系", "排除所选群系");
+    private final Components.SegmentedControl slimeSeg = new Components.SegmentedControl("不限史莱姆", "排除史莱姆区块");
     private final Components.SegmentedControl precisionSeg = new Components.SegmentedControl("标准 · 逐列全高度", "极速 · 中心列预筛");
 
     private final JLabel targetInfoLabel = new JLabel();
@@ -81,11 +82,13 @@ final class FinderFrame extends JFrame {
     private JLabel statusLabel;
     private JLabel timeLabel;
     private JLabel progressNoteLabel;
+    private JLabel slimeInfoLabel;
     private javax.swing.Timer progressTimer;
     private SearchWorker activeWorker;
     private long searchStartNanos;
     private boolean searching;
     private boolean resultsApproximate;
+    private int resultsTargetSide;
     private JPanel leftContent;
     private JPanel leftFooter;
 
@@ -99,7 +102,7 @@ final class FinderFrame extends JFrame {
         savedSelections.get(0).addAll(selectedBiomes);
         modeSeg.setSelectedIndex(1); // default: exclude the selected biomes
         targetField.setText("21");
-        topKField.setText("20");
+        topKField.setText("1");
         tpYField.setText("128");
         xMinField.setText("-1000");
         zMinField.setText("-1000");
@@ -205,11 +208,11 @@ final class FinderFrame extends JFrame {
         addCard(c1, 12);
 
         JPanel c2 = card();
-        addSection(c2, "02", "目标与搜索范围", "目标只是达标线");
+        addSection(c2, "02", "目标与搜索范围", "达到目标即停止");
         targetField.setFont(Theme.MONO_LARGE);
         targetField.setHorizontalAlignment(JTextField.CENTER);
         targetField.setPreferredSize(new Dimension(78, 38));
-        targetField.setToolTipText("目标空置域边长（按区块计）。它只用于标记结果是否达标，不会限制实际最大结果。");
+        targetField.setToolTipText("目标空置域边长（按区块计）。找到满足群系规则的 N×N 正方形就立即输出并停止，不再扫完整个范围寻找最大正方形。");
         JPanel targetRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 0, 0));
         targetRow.setOpaque(false);
         targetRow.add(targetField);
@@ -218,7 +221,7 @@ final class FinderFrame extends JFrame {
         targetInfoLabel.setForeground(Theme.TEXT_SOFT);
         targetRow.add(targetInfoLabel);
         addGB(c2, targetRow, 0, 1, 2, 1, 1, 0, GridBagConstraints.HORIZONTAL, new Insets(8, 0, 4, 0));
-        addGB(c2, hintLabel("目标只用于标记达标；实际取最大正方形，可大于或小于目标。"),
+        addGB(c2, hintLabel("达标即停：输出边长固定为目标值的正方形，不再扫描全范围找最大值。"),
             0, 2, 2, 1, 1, 0, GridBagConstraints.HORIZONTAL, new Insets(0, 0, 0, 0));
         addGB(c2, divider(), 0, 3, 2, 1, 1, 0, GridBagConstraints.HORIZONTAL, new Insets(12, 0, 11, 0));
 
@@ -270,8 +273,8 @@ final class FinderFrame extends JFrame {
         addGB(c2, presets, 0, 7, 2, 1, 1, 0, GridBagConstraints.HORIZONTAL, new Insets(0, -6, 0, 0));
         addGB(c2, divider(), 0, 8, 2, 1, 1, 0, GridBagConstraints.HORIZONTAL, new Insets(11, 0, 9, 0));
         precisionSeg.setToolTipText("<html><b>标准 · 逐列全高度</b>：每个区块检查全部 16 条 4×4 格柱，逐列严格。<br>"
-            + "<b>极速 · 中心列预筛</b>：每区块只检查 1 条内部柱，约快 6～9 倍，<br>但可能把边缘违规的区块算进去，只适合初筛。需要准确结果请用标准模式。</html>");
-        JLabel speedLabel = new JLabel("速度模式（极速为近似预筛，结果可能偏大）");
+            + "<b>极速 · 中心列预筛</b>：每区块只检查 1 条内部柱，约快 6～9 倍，<br>但可能漏查边缘违规列，结果可能误报。达到目标仍会立即停止。</html>");
+        JLabel speedLabel = new JLabel("速度模式（极速仅中心列预筛，可能误报）");
         speedLabel.setFont(Theme.FONT_LABEL);
         speedLabel.setForeground(Theme.TEXT_SOFT);
         addGB(c2, speedLabel, 0, 9, 2, 1, 1, 0, GridBagConstraints.HORIZONTAL, new Insets(0, 0, 6, 0));
@@ -296,19 +299,31 @@ final class FinderFrame extends JFrame {
         addGB(c3, biomeNamesLabel, 0, 4, 2, 1, 1, 0, GridBagConstraints.HORIZONTAL, new Insets(0, 0, 7, 0));
         addGB(c3, hintLabel("支持搜索、多选；可一键选择海洋类或寒带冰雪类。"),
             0, 5, 2, 1, 1, 0, GridBagConstraints.HORIZONTAL, new Insets(0, 0, 0, 0));
+        addGB(c3, divider(), 0, 6, 2, 1, 1, 0, GridBagConstraints.HORIZONTAL, new Insets(11, 0, 9, 0));
+        JLabel slimeLabel = new JLabel("史莱姆区块筛选（仅主世界）");
+        slimeLabel.setFont(Theme.FONT_LABEL);
+        slimeLabel.setForeground(Theme.TEXT_SOFT);
+        addGB(c3, slimeLabel, 0, 7, 2, 1, 1, 0, GridBagConstraints.HORIZONTAL, new Insets(0, 0, 6, 0));
+        slimeSeg.setToolTipText("<html><b>不限史莱姆</b>：只按群系规则筛选。<br><b>排除史莱姆区块</b>：要求目标 N×N 正方形内的"
+            + "每一个区块都不是史莱姆区块（Java 26.3 规则）。<br>目标越大，完全没有史莱姆区块的概率越低。</html>");
+        addGB(c3, slimeSeg, 0, 8, 2, 1, 1, 0, GridBagConstraints.HORIZONTAL, new Insets(0, 0, 7, 0));
+        slimeInfoLabel = new JLabel();
+        slimeInfoLabel.setFont(Theme.FONT_TINY);
+        slimeInfoLabel.setForeground(Theme.MUTED);
+        addGB(c3, slimeInfoLabel, 0, 9, 2, 1, 1, 0, GridBagConstraints.HORIZONTAL, new Insets(0, 0, 0, 0));
         addCard(c3, 12);
 
         JPanel c4 = card();
         addSection(c4, "04", "结果与传送", "");
         topKField.setFont(Theme.MONO_LARGE);
         topKField.setHorizontalAlignment(JTextField.CENTER);
-        topKField.setToolTipText("返回前 K 个面积最大的结果（1–500）；选中一个区域后，与它共享区块的候选不会再输出。");
+        topKField.setToolTipText("最多输出几个达标结果（1–500），默认 1：找到第一个目标立即停止。设为更大值时会继续寻找与已输出结果不共享区块的另一个达标正方形，凑够数量或扫描结束即停。");
         tpYField.setFont(Theme.MONO_LARGE);
         tpYField.setHorizontalAlignment(JTextField.CENTER);
         tpYField.setToolTipText("复制 /tp 指令时使用的 Y 坐标；可随时修改，不会触发重新搜索。默认 128。");
         JPanel outputGrid = new JPanel(new GridBagLayout());
         outputGrid.setOpaque(false);
-        addGB(outputGrid, labeledField("最多返回结果数", topKField, Theme.TEXT_SOFT), 0, 0, 1, 1, 1, 0,
+        addGB(outputGrid, labeledField("最多输出达标结果数（默认 1）", topKField, Theme.TEXT_SOFT), 0, 0, 1, 1, 1, 0,
             GridBagConstraints.HORIZONTAL, new Insets(0, 0, 0, 5));
         addGB(outputGrid, labeledField("TP 指令高度 Y（−64…320）", tpYField, Theme.TEXT_SOFT), 1, 0, 1, 1, 1, 0,
             GridBagConstraints.HORIZONTAL, new Insets(0, 5, 0, 0));
@@ -341,7 +356,7 @@ final class FinderFrame extends JFrame {
         startButton.setFont(new Font(Theme.FONT_FAMILY, Font.BOLD, 15));
         startButton.setIcon(Theme.icon("play", 17, Theme.INK));
         startButton.setPreferredSize(new Dimension(0, 48));
-        startButton.setToolTipText("按当前种子、范围与群系规则搜索最大的全高度合格正方形");
+        startButton.setToolTipText("按当前种子、范围和群系规则寻找达到目标边长的合格正方形；找到即停并输出结果");
         startButton.addActionListener(e -> onStartOrStop());
         addGB(leftFooter, startButton, 0, 1, 1, 1, 1, 0, GridBagConstraints.HORIZONTAL, new Insets(0, 0, 4, 0));
         JLabel privacy = new JLabel("向下滚动左侧可设置结果数量与 TP 高度  ·  本地离线计算", SwingConstants.CENTER);
@@ -463,7 +478,7 @@ final class FinderFrame extends JFrame {
             Theme.BORDER, Theme.FONT_LABEL, 15);
         first.add(resultCountPill);
         titles.add(first);
-        JLabel sub = new JLabel("按面积从大到小排列  ·  结果之间不共享任何区块");
+        JLabel sub = new JLabel("达到目标即输出  ·  结果之间不共享任何区块");
         sub.setFont(Theme.FONT_SMALL);
         sub.setForeground(Theme.MUTED);
         titles.add(sub);
@@ -482,8 +497,8 @@ final class FinderFrame extends JFrame {
         JPanel stats = new JPanel(new GridLayout(1, 3, 11, 0));
         stats.setOpaque(false);
         stats.setPreferredSize(new Dimension(0, 98));
-        sideStat = new StatCard("最大空置域", Theme.ACCENT);
-        areaStat = new StatCard("最大面积", Theme.CYAN);
+        sideStat = new StatCard("达标空置域", Theme.ACCENT);
+        areaStat = new StatCard("空置域面积", Theme.CYAN);
         targetStat = new StatCard("目标达成情况", Theme.AMBER);
         stats.add(sideStat);
         stats.add(areaStat);
@@ -580,7 +595,7 @@ final class FinderFrame extends JFrame {
             }
         });
         table.getAccessibleContext().setAccessibleName("空置域搜索结果表");
-        table.getAccessibleContext().setAccessibleDescription("每行一个按面积降序的结果。选中行后按 Enter 可复制该行 TP 指令。");
+        table.getAccessibleContext().setAccessibleDescription("每行一个达到目标边长的空置域。选中行后按 Enter 可复制该行 TP 指令。");
 
         JScrollPane tableScroll = new JScrollPane(table);
         Components.styleScroll(tableScroll);
@@ -630,7 +645,7 @@ final class FinderFrame extends JFrame {
         box.add(Box.createVerticalStrut(8));
         box.add(emptyDescription);
         empty.add(box);
-        setEmptyState("还没有结果", "在左侧填写种子与搜索范围，选好群系后点击「开始查找」。<br>程序会找出范围内可以成立的最大正方形空置域。");
+            setEmptyState("还没有结果", "在左侧填写种子与搜索范围，选好群系后点击「开始查找」。<br>程序会寻找达到目标边长的合格正方形，找到即停。");
         return empty;
     }
 
@@ -680,6 +695,10 @@ final class FinderFrame extends JFrame {
             clearErrors();
             updateBiomeLabels();
         });
+        slimeSeg.setOnChange(index -> {
+            clearErrors();
+            updateSlimeInfo();
+        });
     }
 
     private void changeDimension(int newDimension) {
@@ -717,6 +736,10 @@ final class FinderFrame extends JFrame {
     }
 
     private void updateDimensionChrome() {
+        boolean overworld = dimension == 0;
+        for (int i = 0; i < slimeSeg.getComponentCount(); i++) slimeSeg.getComponent(i).setEnabled(overworld);
+        if (!overworld) slimeSeg.setSelectedIndex(0);
+        updateSlimeInfo();
         if (progressNoteLabel != null) {
             progressNoteLabel.setText(dimension == 1
                 ? "下界群系不随高度变化（每列 1 次采样）  ·  水平精度：4×4 格  ·  正方形按区块边界对齐"
@@ -724,9 +747,9 @@ final class FinderFrame extends JFrame {
         }
         precisionSeg.setToolTipText(dimension == 1
             ? "<html><b>标准 · 逐列全高度</b>：每个区块检查全部 16 个 4×4 格列；地狱群系不随高度变化，每列只需 1 次采样。<br>"
-                + "<b>极速 · 中心列预筛</b>：每区块只检查 1 条内部列，约快数倍，但可能把边缘违规区块算进去，只适合初筛。</html>"
+                + "<b>极速 · 中心列预筛</b>：每区块只检查 1 条内部列，约快数倍，但可能漏查边缘违规列，结果可能误报。</html>"
             : "<html><b>标准 · 逐列全高度</b>：每个区块检查全部 16 条 4×4 格柱，逐列严格。<br>"
-                + "<b>极速 · 中心列预筛</b>：每区块只检查 1 条内部柱，约快 6～9 倍，<br>但可能把边缘违规的区块算进去，只适合初筛。需要准确结果请用标准模式。</html>");
+                + "<b>极速 · 中心列预筛</b>：每区块只检查 1 条内部柱，约快 6～9 倍，<br>但可能漏查边缘违规列，结果可能误报。达到目标仍会立即停止。</html>");
     }
 
     private void showIdleEmptyState() {
@@ -734,7 +757,7 @@ final class FinderFrame extends JFrame {
             setEmptyState("还没有地狱群系结果",
                 "先选择要包含或排除的地狱群系，再点击「开始查找」。<br>可搜索：下界荒地、灵魂沙峡谷、绯红森林、诡异森林、玄武岩三角洲。");
         } else {
-            setEmptyState("还没有结果", "在左侧填写种子与搜索范围，选好群系后点击「开始查找」。<br>程序会找出范围内可以成立的最大正方形空置域。");
+            setEmptyState("还没有结果", "在左侧填写种子与搜索范围，选好群系后点击「开始查找」。<br>程序会寻找达到目标边长的合格正方形，找到即停。");
         }
     }
 
@@ -798,7 +821,7 @@ final class FinderFrame extends JFrame {
         try {
             int target = SearchRequest.parseInt(targetField.getText(), "target", "目标边长", 1, 1_000_000);
             targetInfoLabel.setText("<html><b>" + target + " × " + target + " 区块</b>　<span style='color:#7a90a8'>≈ "
-                + Theme.fmt((long) target * 16) + " × " + Theme.fmt((long) target * 16) + " 格的目标</span></html>");
+                + Theme.fmt((long) target * 16) + " × " + Theme.fmt((long) target * 16) + " 格 · 找到即停</span></html>");
             targetInfoLabel.setForeground(Theme.TEXT_SOFT);
         } catch (SearchRequest.InputException ex) {
             targetInfoLabel.setText("输入有效的正整数目标（按区块计）");
@@ -806,6 +829,43 @@ final class FinderFrame extends JFrame {
         }
         updateRangeInfo();
         updateBiomeLabels();
+        updateSlimeInfo();
+    }
+
+    private boolean avoidSlimes() {
+        return dimension == 0 && slimeSeg.getSelectedIndex() == 1;
+    }
+
+    private void updateSlimeInfo() {
+        if (slimeInfoLabel == null) return;
+        if (dimension == 1) {
+            slimeInfoLabel.setText("地狱（下界）没有史莱姆区块，因此此筛选只适用于主世界。");
+            slimeInfoLabel.setForeground(Theme.FAINT);
+            return;
+        }
+        if (!avoidSlimes()) {
+            slimeInfoLabel.setText("不筛选史莱姆：只检查群系，目标区域内允许有史莱姆区块。");
+            slimeInfoLabel.setForeground(Theme.MUTED);
+            return;
+        }
+        int target;
+        try {
+            target = SearchRequest.parseInt(targetField.getText(), "target", "目标边长", 1, 1_000_000);
+        } catch (SearchRequest.InputException ex) {
+            slimeInfoLabel.setText("请输入有效的目标边长后再筛选史莱姆。");
+            slimeInfoLabel.setForeground(Theme.AMBER);
+            return;
+        }
+        double p = Math.pow(0.9, (double) target * target);
+        String pct;
+        if (p == 0.0) pct = "＜1e-300%";
+        else if (p >= 0.01) pct = String.format(Locale.ROOT, "%.2f%%", p * 100.0);
+        else if (p >= 0.0001) pct = String.format(Locale.ROOT, "%.4f%%", p * 100.0);
+        else pct = String.format(Locale.ROOT, "%.2e%%", p * 100.0);
+        slimeInfoLabel.setText("<html><body style='width:" + WRAP_PX + "px'>目标 <b>" + target + " × " + target
+            + "</b> 的全部 <b>" + Theme.fmt((long) target * target) + "</b> 个区块都不是史莱姆区块：理论概率约 <b>" + pct
+            + "</b>。目标越大越稀有，建议先用较小目标。</body></html>");
+        slimeInfoLabel.setForeground(p < 0.01 ? Theme.AMBER : Theme.TEXT_SOFT);
     }
 
     private void updateRangeInfo() {
@@ -834,22 +894,12 @@ final class FinderFrame extends JFrame {
                 return;
             }
             long w = maxCx - minCx + 1, h = maxCz - minCz + 1, cells = w * h;
-            String largeNote = "";
-            if (cells > 16_000_000L) {
-                if (dimension == 0) {
-                    // Very rough throughput from 16-thread reference runs, shown
-                    // only to set expectations. Live ETA is computed from actual
-                    // progress once the scan starts.
-                    largeNote = " · 粗估标准 " + roughDuration(cells / 12_000L)
-                        + " / 极速 " + roughDuration(cells / 165_000L);
-                } else {
-                    largeNote = " · 地狱大范围，耗时会明显增加";
-                }
-                if (cells > SearchRequest.IN_MEMORY_SCAN_CHUNKS) largeNote += " · 低内存流式扫描";
-            }
+            String largeNote = " · 达标即停";
+            if (cells > SearchRequest.IN_MEMORY_SCAN_CHUNKS) largeNote += " · 低内存逐行流式";
             rangeInfoLabel.setToolTipText("<html>仅统计完整落入所填范围的区块。每个候选空置域也必须完整位于这个有效搜索区内。<br>"
                 + "搜索范围只受 Minecraft 世界边界限制（方块 ±29,999,984 / 区块 ±1,874,999）。<br>"
-                + "大范围耗时按参考机器吞吐粗略估计；实际以运行中的进度和 ETA 为准。</html>");
+                + "现在搜索采用达标即停：找到满足目标边长的正方形就立即输出。<br>只有目标始终无解时才会扫完整个范围；"
+                + "可随时停止，实际 ETA 按运行中的进度计算。</html>");
             rangeInfoLabel.setText("<html><body style='width:" + WRAP_PX + "px'>有效区：X <b>" + minCx + "…" + maxCx + "</b> · Z <b>"
                 + minCz + "…" + maxCz + "</b> · <b>" + w + " × " + h + "</b> 区块（" + Theme.fmt(cells) + "）"
                 + largeNote + "</body></html>");
@@ -857,15 +907,6 @@ final class FinderFrame extends JFrame {
         } catch (SearchRequest.InputException ex) {
             rangeInfoLabel.setText("<html><body style='width:" + WRAP_PX + "px'><font color='#ff7e91'>请填写有效的整数范围</font></body></html>");
         }
-    }
-
-    private static String roughDuration(long seconds) {
-        seconds = Math.max(1, seconds);
-        if (seconds < 90) return seconds + "秒";
-        if (seconds < 3600) return Math.max(1, Math.round(seconds / 60.0)) + "分钟";
-        if (seconds < 86_400) return String.format(Locale.ROOT, "%.1f小时", seconds / 3600.0);
-        if (seconds < 31_557_600) return String.format(Locale.ROOT, "%.1f天", seconds / 86_400.0);
-        return String.format(Locale.ROOT, "%.1f年", seconds / 31_557_600.0);
     }
 
     private void updateBiomeLabels() {
@@ -982,7 +1023,7 @@ final class FinderFrame extends JFrame {
         try {
             request = SearchRequest.parse(seedField.getText(), targetField.getText(), topKField.getText(), tpYField.getText(),
                 xMinField.getText(), zMinField.getText(), xMaxField.getText(), zMaxField.getText(),
-                currentUnit == 1, excludeMode, selectedBiomes);
+                currentUnit == 1, excludeMode, selectedBiomes, avoidSlimes());
         } catch (SearchRequest.InputException ex) {
             showInputError(ex);
             return;
@@ -995,6 +1036,7 @@ final class FinderFrame extends JFrame {
         boolean turbo = precisionSeg.getSelectedIndex() == 1;
         boolean nether = dimension == 1;
         resultsApproximate = false;
+        resultsTargetSide = request.targetSide;
         results.clear();
         resultModel.setRows(List.of());
         resultModel.fireTableDataChanged();
@@ -1009,30 +1051,31 @@ final class FinderFrame extends JFrame {
         searchStartNanos = System.nanoTime();
         boolean large = (long) request.chunksX * request.chunksZ > 500_000L;
         boolean veryLarge = (long) request.chunksX * request.chunksZ > SearchRequest.IN_MEMORY_SCAN_CHUNKS;
+        int wanted = request.targetSide;
+        String goal = wanted + " × " + wanted;
         if (turbo) {
             setStatus(veryLarge
-                ? "超大范围低内存流式扫描中…" + (nether ? "只检查每区块中心列（下界群系不分高度）" : "只检查每区块中心列与全高度群系")
-                    + "，可能耗时很久，可随时停止"
-                : (nether ? "地狱极速预筛中…只检查每区块中心列（下界群系不分高度），可随时停止"
-                    : "极速预筛中…只检查每区块中心列与全高度群系，可随时停止"), Theme.TEXT_SOFT);
+                ? "超大范围低内存流式搜索中…寻找 " + goal + " 目标（中心列预筛），找到即停，可随时停止"
+                : "极速预筛中…寻找 " + goal + " 目标（仅中心列预筛），找到即停，可随时停止", Theme.TEXT_SOFT);
         } else if (veryLarge) {
-            setStatus("超大范围低内存流式扫描中…正在逐行检查" + (nether ? "下界群系" : "全高度群系")
-                + "，可能耗时很久，可随时停止", Theme.TEXT_SOFT);
+            setStatus("超大范围低内存流式搜索中…寻找 " + goal + " 目标，找到即停，可随时停止", Theme.TEXT_SOFT);
         } else if (nether) {
-            setStatus(large ? "地狱大范围扫描中…正在检查 4×4 列的下界群系，可随时停止"
-                : "正在扫描地狱群系并寻找最大正方形…", Theme.TEXT_SOFT);
+            setStatus(large ? "地狱搜索中…寻找 " + goal + " 目标，找到即停，可随时停止"
+                : "正在搜索地狱群系 " + goal + " 目标，找到即停…", Theme.TEXT_SOFT);
         } else {
-            setStatus(large ? "大范围扫描中…正在检查全高度群系，可随时停止" : "正在扫描群系列并寻找最大正方形…", Theme.TEXT_SOFT);
+            setStatus(large ? "大范围搜索中…寻找 " + goal + " 目标，找到即停，可随时停止"
+                : "正在搜索 " + goal + " 目标空置域，找到即停…", Theme.TEXT_SOFT);
         }
         timeLabel.setText("已用 00:00");
         if (turbo) {
-            setEmptyState("正在极速预筛空置域…", nether
-                ? "只检查每区块的中心列；下界群系不随高度变化，<br>速度快但不是逐列严格结果。"
-                : "只检查每区块的中心列与全高度群系，<br>速度快但不是逐列严格结果。");
+            setEmptyState("正在寻找 " + goal + " 目标…", nether
+                ? "只检查每区块的中心列；下界群系不随高度变化。<br>达到目标立即停止；这只是近似预筛，未逐列验证。"
+                : "只检查每区块的中心列；达到目标立即停止。<br>极速模式未逐列验证，结果可能误报。");
         } else if (nether) {
-            setEmptyState("正在寻找最大地狱群系空置域…", "正在逐列检查全部 4×4 列的下界群系，<br>并寻找互不共享区块的最大正方形。请稍候。");
+            setEmptyState("正在搜索地狱 " + goal + " 目标…", "正在逐列检查全部 4×4 列的下界群系，<br>找到第一个 " + goal + " 合格正方形立即输出。");
         } else {
-            setEmptyState("正在寻找最大空置域…", "正在逐列检查 Y −64…319 的全部群系，<br>并寻找互不共享区块的最大正方形。请稍候。");
+            setEmptyState("正在搜索 " + goal + " 目标空置域…", "正在逐列检查 Y −64…319 的全部群系" + (request.avoidSlimes ? "及史莱姆区块" : "")
+                + "，<br>找到第一个 " + goal + " 合格正方形立即输出。");
         }
         tableCardLayout.show(tableCards, "empty");
         resetStats(true);
@@ -1108,7 +1151,8 @@ final class FinderFrame extends JFrame {
             NativeEngine e = null;
             try {
                 e = new NativeEngine(request.seed, request.minChunkX, request.minChunkZ, request.chunksX, request.chunksZ,
-                    request.allowed, request.topK, turbo ? 1 : 0, nether ? 1 : 0);
+                    request.allowed, request.topK, turbo ? 1 : 0, nether ? 1 : 0,
+                    request.targetSide, request.avoidSlimes);
                 engine = e;
                 if (cancelRequested) e.cancel();
                 int code = e.run();
@@ -1164,26 +1208,30 @@ final class FinderFrame extends JFrame {
             resultModel.setRows(results);
             progressBar.setValue(1.0);
             timeLabel.setText("用时 " + formatDuration(outcome.elapsedMs));
+            int goalSide = request.targetSide;
+            String goalText = goalSide + " × " + goalSide;
             if (results.isEmpty()) {
                 if (turbo) {
-                    setStatus((nether ? "地狱" : "") + "极速近似完成 · 没有通过中心列预筛的空置域（未逐列验证）", Theme.AMBER);
+                    setStatus((nether ? "地狱" : "") + "极速近似完成 · 未找到 " + goalText + " 目标（仅中心列预筛，未逐列验证）", Theme.AMBER);
                     resultCountPill.setText("极速近似 · 0 个");
                 } else {
-                    setStatus(nether ? "地狱搜索完成 · 这个范围内没有合格的地狱群系空置域"
-                        : "搜索完成 · 这个范围内没有合格的全高度空置域", Theme.AMBER);
+                    setStatus((nether ? "地狱" : "") + "搜索完成 · 范围内没有找到 " + goalText + " 目标空置域", Theme.AMBER);
                     resultCountPill.setText("0 个结果");
                 }
                 resultCountPill.setForeground(Theme.AMBER);
                 if (turbo) {
-                    setEmptyState("极速预筛没有找到空置域",
-                        "极速模式只检查每区块的一个中心列。<br>请切回「标准 · 逐列全高度」确认，或调整范围与群系条件。");
+                    setEmptyState("极速预筛没有找到 " + goalText + " 目标",
+                        "极速模式只检查每区块的一个中心列，已扫描整个范围。<br>"
+                            + (request.avoidSlimes ? "目标内无史莱姆区块的条件很稀有，可尝试缩小目标或关闭史莱姆筛选。<br>" : "")
+                            + "请切回「标准 · 逐列全高度」确认，或调整目标、范围与群系条件。");
                 } else {
                     if (nether) {
-                        setEmptyState("没有符合条件的地狱群系空置域",
-                            "可以尝试扩大搜索范围、减少排除的地狱群系，或改用「只包含所选群系」模式。<br>下界群系按 4×4 格逐列检查全部区域（群系不随高度变化）。");
+                        setEmptyState("没有找到地狱 " + goalText + " 目标空置域",
+                            "已经扫描整个范围。可以尝试缩小目标、扩大搜索范围、减少排除的地狱群系，或改用「只包含所选群系」模式。<br>下界群系按 4×4 格逐列检查全部区域（群系不随高度变化）。");
                     } else {
-                        setEmptyState("没有符合条件的空置域",
-                            "可以尝试扩大搜索范围、减少排除的群系，或改用「只包含所选群系」模式。<br>全高度严格检查会淘汰任意高度出现不允许群系的区域。");
+                        setEmptyState("没有找到 " + goalText + " 目标空置域",
+                            (request.avoidSlimes ? "目标区域内完全没有史莱姆区块的条件非常稀有，可尝试缩小目标或关闭史莱姆筛选。<br>" : "")
+                                + "已经扫描整个范围。可以尝试缩小目标、扩大搜索范围、减少排除的群系，或改用「只包含所选群系」模式。<br>全高度严格检查会淘汰任意高度出现不允许群系的区域。");
                     }
                 }
                 tableCardLayout.show(tableCards, "empty");
@@ -1196,13 +1244,12 @@ final class FinderFrame extends JFrame {
                 copyAllButton.setEnabled(true);
                 resultCountPill.setText(turbo ? "极速近似 · " + results.size() + " 个" : results.size() + " 个空置域");
                 resultCountPill.setForeground(turbo ? Theme.AMBER : Theme.ACCENT);
-                String reach = results.get(0).sideChunks() >= request.targetSide ? "已达到目标" : "未达到目标";
                 if (turbo) {
-                    setStatus("极速近似完成 · 最大 " + results.get(0).sideChunks() + " × " + results.get(0).sideChunks()
-                        + " 区块（仅中心列预筛，可能偏大；未逐列验证）", Theme.AMBER);
+                    setStatus("极速近似完成 · 找到 " + results.size() + " 个 " + goalText
+                        + " 目标（仅中心列预筛，可能误报；未逐列验证）", Theme.AMBER);
                 } else {
-                    setStatus((nether ? "地狱" : "") + "搜索完成 · 最大 " + results.get(0).sideChunks() + " × " + results.get(0).sideChunks()
-                        + " 区块 · " + reach + " " + request.targetSide + " × " + request.targetSide, Theme.ACCENT);
+                    setStatus((nether ? "地狱" : "") + "搜索完成 · 找到 " + results.size() + " 个 " + goalText + " 目标空置域"
+                        + (request.avoidSlimes ? " · 区域内无史莱姆区块" : "") + "（达标即停）", Theme.ACCENT);
                 }
                 updateStats(results, request.targetSide, turbo, nether);
             }
@@ -1226,8 +1273,8 @@ final class FinderFrame extends JFrame {
     }
 
     private void markNoResultsStats(int target, boolean turbo, boolean nether) {
-        sideStat.setSub(turbo ? "中心列预筛没有通过的区域（近似）"
-            : (nether ? "范围内没有合格的地狱群系空置域" : "范围内没有合格的全高度空置域"));
+        sideStat.setSub(turbo ? "中心列预筛没有找到目标（近似）"
+            : "整个范围都没有找到目标空置域");
         areaStat.setSub(turbo ? "极速近似 · 没有结果" : "没有结果");
         targetStat.setSub("目标 " + target + " × " + target + " 区块 · " + (turbo ? "预筛无结果" : "无合格区域"));
     }
@@ -1238,16 +1285,16 @@ final class FinderFrame extends JFrame {
         sideStat.setValue(side + " × " + side + " 区块", Theme.ACCENT);
         sideStat.setSub(Theme.fmt((long) side * 16) + " × " + Theme.fmt((long) side * 16) + " 格");
         areaStat.setValue(Theme.fmt(top.areaBlocks()) + " 格²", Theme.CYAN);
-        areaStat.setSub(turbo ? "极速近似 · 未逐列验证" : Theme.fmt((long) side * side) + " 区块² · 首条结果");
+        areaStat.setSub(turbo ? "极速近似 · 未逐列验证" : Theme.fmt((long) side * side) + " 区块² · 达标结果");
         if (turbo) {
-            sideStat.setSub("仅中心列预筛 · 边长可能偏大");
-            targetStat.setValue(side >= target ? "预筛达标" : "预筛未达标", side >= target ? Theme.ACCENT : Theme.AMBER);
+            sideStat.setSub("仅中心列预筛 · 结果可能误报");
+            targetStat.setValue("预筛达标", Theme.ACCENT);
             targetStat.setSub("极速近似 · 请切回标准模式确认");
             return;
         }
         if (side >= target) {
             targetStat.setValue("已达标", Theme.ACCENT);
-            targetStat.setSub("最大空置域达到 " + target + " × " + target + " 区块");
+            targetStat.setSub("达到目标 " + target + " × " + target + " 区块" + (rows.size() > 1 ? " · 共 " + rows.size() + " 个" : ""));
         } else {
             targetStat.setValue("未达标", Theme.AMBER);
             targetStat.setSub("目标 " + target + " × " + target + " · 最大仅 " + side + " × " + side);
@@ -1343,7 +1390,7 @@ final class FinderFrame extends JFrame {
     }
 
     // --------------------------------------------------------------- table parts
-    private static final String[] COLUMNS = {"#", "边长 · 达标情况", "最大面积", "中心坐标 (X, Z)", "空置域范围（方块）", "操作"};
+    private static final String[] COLUMNS = {"#", "边长 · 达标情况", "面积（达标）", "中心坐标 (X, Z)", "空置域范围（方块）", "操作"};
 
     private final class ResultModel extends AbstractTableModel {
         private List<NativeEngine.SearchResult> rows = List.of();
@@ -1401,7 +1448,10 @@ final class FinderFrame extends JFrame {
                     l.setBorder(BorderFactory.createEmptyBorder(0, 2, 0, 2));
                 }
                 case 1 -> {
-                    boolean hit = r.sideChunks() >= getTargetOrMinusOne();
+                    // Snapshot from the search that produced these rows, not the
+                    // live editable target field: editing target later must not
+                    // flip an already-finished row between 达标 / 未达标.
+                    boolean hit = r.sideChunks() >= resultsTargetSide;
                     // HTML text does not inherit Java's logical-font fallback;
                     // use the UI family for every cell that mixes numbers and Chinese.
                     l.setFont(Theme.FONT_BOLD);
@@ -1437,14 +1487,6 @@ final class FinderFrame extends JFrame {
                 default -> { }
             }
             return l;
-        }
-    }
-
-    private int getTargetOrMinusOne() {
-        try {
-            return SearchRequest.parseInt(targetField.getText(), "target", "目标边长", 1, 1_000_000);
-        } catch (SearchRequest.InputException e) {
-            return Integer.MAX_VALUE;
         }
     }
 

@@ -343,15 +343,15 @@ final class Components {
                 Theme.aa(g);
                 int w = getWidth(), h = getHeight();
                 Shape shape = new RoundRectangle2D.Float(1, 1, w - 2, h - 2, 9, 9);
-                if (isSelected()) {
+                if (isSelected() && isEnabled()) {
                     g.setPaint(new GradientPaint(0, 0, new Color(80, 235, 192), w, 0, new Color(59, 202, 224)));
                     g.fill(shape);
-                } else if (getModel().isRollover()) {
+                } else if (isEnabled() && getModel().isRollover()) {
                     g.setColor(new Color(28, 47, 71));
                     g.fill(shape);
                 }
                 g.dispose();
-                setForeground(isSelected() ? Theme.INK : Theme.TEXT_SOFT);
+                setForeground(!isEnabled() ? Theme.FAINT : (isSelected() ? Theme.INK : Theme.TEXT_SOFT));
                 super.paintComponent(graphics);
             }
         }

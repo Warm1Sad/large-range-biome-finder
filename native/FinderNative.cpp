@@ -40,6 +40,10 @@ struct Finder {
     int32_t height = 0;  // chunks
     int32_t threads = 1;
     int32_t topK = 20;
+    int32_t targetSide = 0; // >0: stop as soon as a target-sized square is found
+    bool targetMode = false;
+    bool slimeFree = false; // require every chunk of the target to be a non-slime chunk
+    bool allAllowed = false;
     int32_t searchMode = 0; // 0 = all 16 columns, 1 = one-column centre prefilter (approximate)
     int32_t dimension = 0;  // 0 = Overworld, 1 = Nether
     uint8_t allowed[256]{};
@@ -61,6 +65,7 @@ struct Finder {
 
 static constexpr int64_t IN_MEMORY_CHUNK_LIMIT = 128LL * 1024 * 1024;
 static constexpr int64_t ORIGINAL_GOOD_LIMIT = 8LL * 1024 * 1024;
+static constexpr size_t TARGET_DP_MEMORY_BUDGET = 256ULL * 1024 * 1024;
 
 // The two interior columns are the most representative and usually reject a
 // non-matching chunk first. All sixteen are still tested in standard mode.
@@ -68,6 +73,36 @@ static const int32_t kColOrder[16][2] = {
     {1,1},{2,2},{1,2},{2,1},{0,0},{1,0},{2,0},{3,0},
     {0,1},{3,1},{0,2},{3,2},{0,3},{1,3},{2,3},{3,3}
 };
+
+// Exact Minecraft Java 26.3 slime-chunk test.
+// WorldgenRandom.seedSlimeChunk(x, z, seed, 987234911) adds the same
+// overflow-prone 32-bit chunk terms as the historical formula, xors the salt,
+// then asks a LegacyRandomSource (Java LCG) for nextInt(10) == 0.
+static inline bool isSlimeChunk(uint64_t seed, int32_t cx, int32_t cz)
+{
+    uint32_t x = (uint32_t)cx;
+    uint32_t z = (uint32_t)cz;
+    int32_t tx = (int32_t)(x * x * 4987142u);
+    int32_t tx2 = (int32_t)(x * 5947611u);
+    int32_t tz = (int32_t)(z * z);
+    int32_t tz2 = (int32_t)(z * 389711u);
+    uint64_t mixed = seed;
+    mixed += (uint64_t)(int64_t)tx;
+    mixed += (uint64_t)(int64_t)tx2;
+    mixed += (uint64_t)((int64_t)tz * 4392871LL);
+    mixed += (uint64_t)(int64_t)tz2;
+    mixed ^= 987234911ULL;
+
+    uint64_t state = (mixed ^ 0x5DEECE66DULL) & ((1ULL << 48) - 1);
+    for (;;) {
+        state = (state * 0x5DEECE66DULL + 11ULL) & ((1ULL << 48) - 1);
+        int32_t u = (int32_t)(state >> 17);
+        int32_t r = u % 10;
+        // Java's signed int overflow in `u - r + 9 < 0` rejects a value.
+        int32_t check = (int32_t)((uint32_t)u - (uint32_t)r + 9u);
+        if (check >= 0) return r == 0;
+    }
+}
 
 static int32_t sampleAt(const Generator* g, int32_t x4, int32_t y4, int32_t z4)
 {
@@ -173,7 +208,9 @@ FINDER_EXPORT Finder* finder_create(
     int32_t topK,
     int32_t threads,
     int32_t mode,
-    int32_t dimension)
+    int32_t dimension,
+    int32_t targetSide,
+    int32_t slimeFree)
 {
     if (!allowed256 || width <= 0 || height <= 0 || topK <= 0) return nullptr;
     if (minChunkX < -1875000 || minChunkZ < -1875000) return nullptr;
@@ -187,9 +224,19 @@ FINDER_EXPORT Finder* finder_create(
     f->width = width;
     f->height = height;
     f->topK = topK;
+    f->targetSide = targetSide;
+    f->targetMode = targetSide > 0;
+    f->slimeFree = slimeFree != 0;
     f->searchMode = std::max(0, std::min<int32_t>(mode, 16));
     f->dimension = dimension == 1 ? 1 : 0;
     std::memcpy(f->allowed, allowed256, 256);
+    f->allAllowed = true;
+    for (int i = 0; i < 256; ++i) {
+        if (!allowed256[i]) {
+            f->allAllowed = false;
+            break;
+        }
+    }
     unsigned hc = std::thread::hardware_concurrency();
     if (hc == 0) hc = 1;
     if (threads <= 0) threads = (int32_t)std::min<unsigned>(hc, 32u);
@@ -200,7 +247,8 @@ FINDER_EXPORT Finder* finder_create(
     // bounded row-streaming fallback instead of refusing the search or trying
     // to allocate terabytes. BIOME_FINDER_FORCE_STREAM is a test hook.
     f->streaming = f->total > IN_MEMORY_CHUNK_LIMIT || std::getenv("BIOME_FINDER_FORCE_STREAM") != nullptr;
-    if (!f->streaming) f->good.assign((size_t)f->total, 0);
+    // Target mode evaluates rows on the fly and does not need a chunk grid.
+    if (!f->streaming && !f->targetMode) f->good.assign((size_t)f->total, 0);
     return f;
 }
 
@@ -214,11 +262,21 @@ FINDER_EXPORT void finder_cancel(Finder* f)
     if (f) f->cancelled.store(true, std::memory_order_relaxed);
 }
 
+// Test hook: force one Finder onto the bounded-memory streaming path without
+// affecting other instances or the reference generators in the same process.
+FINDER_EXPORT void finder_test_force_streaming(Finder* f)
+{
+    if (!f) return;
+    f->streaming = true;
+    f->good.clear();
+    f->good.shrink_to_fit();
+}
+
 FINDER_EXPORT double finder_progress(Finder* f)
 {
     if (!f || f->total <= 0) return 0.0;
     if (f->status == 0) return 1.0;
-    if (f->streaming) {
+    if (f->streaming || f->targetMode) {
         double frac = (double)f->doneInPass.load(std::memory_order_relaxed) / (double)f->total;
         frac = std::max(0.0, std::min(1.0, frac));
         double p = ((double)f->streamPass.load(std::memory_order_relaxed) + frac * 0.98) / (double)std::max(1, f->topK);
@@ -376,6 +434,237 @@ static int32_t runStreaming(Finder* f)
     return f->status;
 }
 
+// ---------------------------------------------------------------- target mode
+// The UI's normal search stops as soon as it reaches the user's target side.
+// A chunk passes when its biome columns pass (strict or centre-column prefilter)
+// and, when requested, it is not a slime chunk. Each result is exactly
+// targetSide x targetSide chunks. Up to topK non-overlapping target squares
+// are returned; with the default topK=1 this stops at the first square.
+
+static inline bool insideSelected(const Finder* f, int32_t x, int32_t z)
+{
+    for (const NativeResult& r : f->results) {
+        int32_t rx = r.chunkX - f->minChunkX;
+        int32_t rz = r.chunkZ - f->minChunkZ;
+        if (x >= rx && x < rx + r.sideChunks && z >= rz && z < rz + r.sideChunks) return true;
+    }
+    return false;
+}
+
+static inline bool targetChunkGood(Finder* f, Generator* gen, int32_t bx, int32_t bz,
+                                   int32_t columnLimit, int64_t* localLookups)
+{
+    if (!f->allAllowed && !evaluateChunk(f, gen, bx, bz, columnLimit, localLookups)) return false;
+    if (f->slimeFree && f->dimension == 0 && isSlimeChunk(f->seed, bx, bz)) {
+        if (!f->allAllowed) f->goodChunks.fetch_sub(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (f->allAllowed) f->goodChunks.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// Multi-threaded target search for ranges up to the in-memory threshold.
+// Rows are split into overlapping bands so every target square belongs wholly
+// to at least one band. The first hit stops all other bands immediately.
+static int32_t runTargetMemory(Finder* f)
+{
+    const int32_t W = f->width;
+    const int32_t H = f->height;
+    const int32_t T = f->targetSide;
+    const int32_t columnLimit = f->searchMode >= 1 ? std::min(f->searchMode, 16) : 16;
+    const size_t dpBytes = (size_t)(W + 1) * sizeof(int32_t) * 2;
+    int maxByMemory = (int)std::max<size_t>(1, TARGET_DP_MEMORY_BUDGET / std::max<size_t>(1, dpBytes));
+    int nt = std::max(1, std::min(f->threads, std::min(H, maxByMemory)));
+
+    for (int32_t rank = 0; rank < f->topK; ++rank) {
+        if (f->cancelled.load(std::memory_order_relaxed)) {
+            f->status = 1;
+            return f->status;
+        }
+        f->streamPass.store(rank, std::memory_order_relaxed);
+        f->doneInPass.store(0, std::memory_order_relaxed);
+        std::atomic<bool> hit{false};
+        std::atomic<bool> stop{false};
+        int32_t hitX = 0, hitZ = 0;
+
+        auto worker = [&](int ti) {
+            int32_t bandStart = (int32_t)((int64_t)ti * H / nt);
+            int32_t bandEnd = (int32_t)((int64_t)(ti + 1) * H / nt);
+            if (bandStart >= bandEnd) return;
+            int32_t scanEnd = std::min<int32_t>(H, bandEnd + T - 1);
+            std::vector<int32_t> prev((size_t)W + 1, 0), cur((size_t)W + 1, 0);
+            Generator gen;
+            bool genReady = false;
+            int64_t localLookups = 0;
+
+            for (int32_t z = bandStart; z < scanEnd; ++z) {
+                if ((z & 31) == 0) {
+                    if (f->cancelled.load(std::memory_order_relaxed)) { stop.store(true, std::memory_order_relaxed); return; }
+                    if (hit.load(std::memory_order_relaxed)) return;
+                }
+                cur[0] = 0;
+                int32_t localDone = 0;
+                for (int32_t x = 0; x < W; ++x) {
+                    if ((x & 1023) == 0) {
+                        if (f->cancelled.load(std::memory_order_relaxed)) { stop.store(true, std::memory_order_relaxed); return; }
+                        if (hit.load(std::memory_order_relaxed)) return;
+                    }
+                    localDone++;
+                    bool good = f->results.empty() || !insideSelected(f, x, z);
+                    if (good) {
+                        bool needGen = !f->allAllowed || (f->slimeFree && f->dimension == 0);
+                        if (needGen && !genReady) {
+                            setupGenerator(&gen, MC_26_3, 0);
+                            applySeed(&gen, f->dimension == 1 ? DIM_NETHER : DIM_OVERWORLD, f->seed);
+                            genReady = true;
+                        }
+                        good = targetChunkGood(f, &gen, f->minChunkX + x, f->minChunkZ + z,
+                                               columnLimit, &localLookups);
+                    }
+                    if (good) {
+                        int32_t a = prev[(size_t)x + 1];
+                        int32_t b = cur[(size_t)x];
+                        int32_t c = prev[(size_t)x];
+                        int32_t v = 1 + std::min(a, std::min(b, c));
+                        if (v > T) v = T;
+                        cur[(size_t)x + 1] = v;
+                        if (v >= T) {
+                            int32_t topX = x - T + 1;
+                            int32_t topZ = z - T + 1;
+                            if (topZ >= bandStart && topZ < bandEnd) {
+                                if (!hit.exchange(true, std::memory_order_relaxed)) {
+                                    hitX = topX;
+                                    hitZ = topZ;
+                                }
+                                f->doneInPass.fetch_add(localDone, std::memory_order_relaxed);
+                                f->lookups.fetch_add(localLookups, std::memory_order_relaxed);
+                                return;
+                            }
+                        }
+                    } else {
+                        cur[(size_t)x + 1] = 0;
+                    }
+                }
+                prev.swap(cur);
+                f->doneInPass.fetch_add(localDone, std::memory_order_relaxed);
+            }
+            f->lookups.fetch_add(localLookups, std::memory_order_relaxed);
+        };
+
+        std::vector<std::thread> pool;
+        pool.reserve((size_t)nt - 1);
+        for (int i = 1; i < nt; ++i) {
+            try { pool.emplace_back(worker, i); } catch (...) { break; }
+        }
+        worker(0);
+        for (auto& th : pool) th.join();
+        if (f->cancelled.load(std::memory_order_relaxed)) {
+            f->status = 1;
+            return f->status;
+        }
+        if (!hit.load(std::memory_order_relaxed)) break;
+        f->results.push_back(makeResult(f, hitX, hitZ, T));
+        f->doneInPass.store(f->total, std::memory_order_relaxed);
+    }
+    f->done.store(f->total, std::memory_order_relaxed);
+    f->status = 0;
+    return f->status;
+}
+
+// Target search for ranges too large for a chunk grid: one sequential row
+// stream, O(width) memory, stopping at the first target square.
+static int32_t runTargetStreaming(Finder* f)
+{
+    const int32_t W = f->width;
+    const int32_t H = f->height;
+    const int32_t T = f->targetSide;
+    const int32_t columnLimit = f->searchMode >= 1 ? std::min(f->searchMode, 16) : 16;
+    std::vector<int32_t> prev((size_t)W + 1, 0), cur((size_t)W + 1, 0);
+    std::vector<uint8_t> blockedRow((size_t)W, 0);
+    Generator gen;
+    bool genReady = false;
+    int64_t localLookups = 0;
+
+    for (int32_t rank = 0; rank < f->topK; ++rank) {
+        if (f->cancelled.load(std::memory_order_relaxed)) {
+            f->status = 1;
+            return f->status;
+        }
+        f->streamPass.store(rank, std::memory_order_relaxed);
+        f->doneInPass.store(0, std::memory_order_relaxed);
+        std::fill(prev.begin(), prev.end(), 0);
+        int32_t foundX = -1, foundZ = -1;
+        for (int32_t z = 0; z < H && foundX < 0; ++z) {
+            if ((z & 63) == 0 && f->cancelled.load(std::memory_order_relaxed)) {
+                f->status = 1;
+                return f->status;
+            }
+            bool hasBlocked = !f->results.empty();
+            if (hasBlocked) {
+                std::fill(blockedRow.begin(), blockedRow.end(), (uint8_t)0);
+                for (const NativeResult& r : f->results) {
+                    int32_t r0 = r.chunkZ - f->minChunkZ;
+                    if (z < r0 || z >= r0 + r.sideChunks) continue;
+                    int32_t x0 = r.chunkX - f->minChunkX;
+                    std::fill(blockedRow.begin() + x0, blockedRow.begin() + x0 + r.sideChunks, (uint8_t)1);
+                }
+            }
+            cur[0] = 0;
+            for (int32_t x = 0; x < W; ++x) {
+                if ((x & 4095) == 0 && f->cancelled.load(std::memory_order_relaxed)) {
+                    f->status = 1;
+                    return f->status;
+                }
+                bool good = !hasBlocked || !blockedRow[(size_t)x];
+                if (good) {
+                    bool needGen = !f->allAllowed || (f->slimeFree && f->dimension == 0);
+                    if (needGen && !genReady) {
+                        setupGenerator(&gen, MC_26_3, 0);
+                        applySeed(&gen, f->dimension == 1 ? DIM_NETHER : DIM_OVERWORLD, f->seed);
+                        genReady = true;
+                    }
+                    good = targetChunkGood(f, &gen, f->minChunkX + x, f->minChunkZ + z,
+                                           columnLimit, &localLookups);
+                }
+                if (good) {
+                    int32_t a = prev[(size_t)x + 1];
+                    int32_t b = cur[(size_t)x];
+                    int32_t c = prev[(size_t)x];
+                    int32_t v = 1 + std::min(a, std::min(b, c));
+                    if (v > T) v = T;
+                    cur[(size_t)x + 1] = v;
+                    if (v >= T) {
+                        foundX = x - T + 1;
+                        foundZ = z - T + 1;
+                        f->doneInPass.store((int64_t)z * W + x + 1, std::memory_order_relaxed);
+                        break;
+                    }
+                } else {
+                    cur[(size_t)x + 1] = 0;
+                }
+            }
+            if (foundX < 0) f->doneInPass.store((int64_t)(z + 1) * W, std::memory_order_relaxed);
+            prev.swap(cur);
+        }
+        if (foundX < 0) break;
+        f->results.push_back(makeResult(f, foundX, foundZ, T));
+    }
+    f->lookups.fetch_add(localLookups, std::memory_order_relaxed);
+    f->done.store(f->total, std::memory_order_relaxed);
+    f->status = 0;
+    return f->status;
+}
+
+static int32_t runTarget(Finder* f)
+{
+    if (f->targetSide > f->width || f->targetSide > f->height) {
+        f->done.store(f->total, std::memory_order_relaxed);
+        f->status = 0;
+        return f->status;
+    }
+    return f->streaming ? runTargetStreaming(f) : runTargetMemory(f);
+}
+
 FINDER_EXPORT int32_t finder_run(Finder* f)
 {
     if (!f) return -1;
@@ -385,6 +674,7 @@ FINDER_EXPORT int32_t finder_run(Finder* f)
         f->status = 1;
         return f->status;
     }
+    if (f->targetMode) return runTarget(f);
     if (f->streaming) return runStreaming(f);
 
     const int32_t W = f->width;
@@ -509,6 +799,11 @@ FINDER_EXPORT int32_t finder_sample_nether_biome(int64_t seed, int32_t x4, int32
     setupGenerator(&gen, MC_26_3, 0);
     applySeed(&gen, DIM_NETHER, (uint64_t)seed);
     return getNetherBiome(&gen.nn, x4, 0, z4, nullptr);
+}
+
+FINDER_EXPORT int32_t finder_is_slime_chunk(int64_t seed, int32_t chunkX, int32_t chunkZ)
+{
+    return isSlimeChunk((uint64_t)seed, chunkX, chunkZ) ? 1 : 0;
 }
 
 FINDER_EXPORT int32_t finder_column_good(

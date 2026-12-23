@@ -36,11 +36,13 @@ public final class NativeEngine implements AutoCloseable {
     private static final MethodHandle H_RUN;
     private static final MethodHandle H_PROGRESS;
     private static final MethodHandle H_CANCEL;
+    private static final MethodHandle H_FORCE_STREAM;
     private static final MethodHandle H_COUNT;
     private static final MethodHandle H_GET;
     private static final MethodHandle H_DESTROY;
     private static final MethodHandle H_SAMPLE;
     private static final MethodHandle H_SAMPLE_NETHER;
+    private static final MethodHandle H_SLIME;
     private static final MethodHandle H_COLUMN_GOOD;
     private static final MethodHandle H_STATS;
     private static final MethodHandle H_DUMP;
@@ -54,10 +56,11 @@ public final class NativeEngine implements AutoCloseable {
                 ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
                 ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
                 ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
-                ValueLayout.JAVA_INT));
+                ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
             H_RUN = down("finder_run", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
             H_PROGRESS = down("finder_progress", FunctionDescriptor.of(ValueLayout.JAVA_DOUBLE, ValueLayout.ADDRESS));
             H_CANCEL = down("finder_cancel", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+            H_FORCE_STREAM = down("finder_test_force_streaming", FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
             H_COUNT = down("finder_result_count", FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
             H_GET = down("finder_get_result", FunctionDescriptor.of(
                 ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
@@ -66,6 +69,9 @@ public final class NativeEngine implements AutoCloseable {
                 ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
                 ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
             H_SAMPLE_NETHER = down("finder_sample_nether_biome", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+            H_SLIME = down("finder_is_slime_chunk", FunctionDescriptor.of(
                 ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
                 ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
             H_COLUMN_GOOD = down("finder_column_good", FunctionDescriptor.of(
@@ -150,6 +156,18 @@ public final class NativeEngine implements AutoCloseable {
      */
     public NativeEngine(long seed, int minChunkX, int minChunkZ, int chunksX, int chunksZ,
                         byte[] allowed256, int topK, int searchMode, int dimension) {
+        this(seed, minChunkX, minChunkZ, chunksX, chunksZ, allowed256, topK, searchMode, dimension, 0, false);
+    }
+
+    /**
+     * Target search constructor: stops after finding up to {@code topK}
+     * non-overlapping squares of exactly {@code targetSide} chunks.
+     * {@code avoidSlimes} additionally requires every chunk in a square to be
+     * a non-slime chunk (Overworld only).
+     */
+    public NativeEngine(long seed, int minChunkX, int minChunkZ, int chunksX, int chunksZ,
+                        byte[] allowed256, int topK, int searchMode, int dimension,
+                        int targetSide, boolean avoidSlimes) {
         if (allowed256 == null || allowed256.length != 256) throw new IllegalArgumentException("allowed256 must have 256 entries");
         // Shared arena: the EDT reads progress and requests cancellation while
         // the worker thread is inside the native call.
@@ -158,12 +176,22 @@ public final class NativeEngine implements AutoCloseable {
             MemorySegment mask = a.allocateFrom(ValueLayout.JAVA_BYTE, allowed256);
             int threadCount = Integer.getInteger("biomefinder.threads", 0);
             MemorySegment h = (MemorySegment) H_CREATE.invokeExact(
-                seed, minChunkX, minChunkZ, chunksX, chunksZ, mask, topK, threadCount, searchMode, dimension);
+                seed, minChunkX, minChunkZ, chunksX, chunksZ, mask, topK, threadCount, searchMode, dimension,
+                targetSide, avoidSlimes ? 1 : 0);
             if (h.equals(MemorySegment.NULL)) throw new IllegalArgumentException("搜索范围过大或参数无效");
             this.arena = a;
             this.handle = h;
         } catch (Throwable t) {
             a.close();
+            throw rethrow(t);
+        }
+    }
+
+    /** Returns 0 on completion, 1 if cancelled. */
+    public void forceStreamingForTest() {
+        try {
+            H_FORCE_STREAM.invokeExact(handle);
+        } catch (Throwable t) {
             throw rethrow(t);
         }
     }
@@ -240,6 +268,15 @@ public final class NativeEngine implements AutoCloseable {
     public static int sampleNetherBiome(long seed, int x4, int z4) {
         try {
             return (int) H_SAMPLE_NETHER.invokeExact(seed, x4, z4);
+        } catch (Throwable t) {
+            throw rethrow(t);
+        }
+    }
+
+    /** Minecraft Java 26.3 slime chunk predicate for an Overworld chunk. */
+    public static boolean isSlimeChunk(long seed, int chunkX, int chunkZ) {
+        try {
+            return (int) H_SLIME.invokeExact(seed, chunkX, chunkZ) != 0;
         } catch (Throwable t) {
             throw rethrow(t);
         }
