@@ -22,7 +22,7 @@ import java.util.List;
  * Swing itself only does parsing, presentation, clipboard and cancellation.
  */
 final class FinderFrame extends JFrame {
-    static final String VERSION = "1.4.0";
+    static final String VERSION = "1.5.0";
     // HTML width is given in CSS pixels, which Swing's HTML renderer scales
     // relative to the UI font. 306 yields ~410 device pixels on this Metal UI
     // and keeps all wrapped labels inside the fixed 472 px settings column.
@@ -895,7 +895,7 @@ final class FinderFrame extends JFrame {
             }
             long w = maxCx - minCx + 1, h = maxCz - minCz + 1, cells = w * h;
             String largeNote = " · 达标即停";
-            if (cells > SearchRequest.IN_MEMORY_SCAN_CHUNKS) largeNote += " · 低内存逐行流式";
+            if (cells > SearchRequest.IN_MEMORY_SCAN_CHUNKS) largeNote += " · 多线程分带";
             rangeInfoLabel.setToolTipText("<html>仅统计完整落入所填范围的区块。每个候选空置域也必须完整位于这个有效搜索区内。<br>"
                 + "搜索范围只受 Minecraft 世界边界限制（方块 ±29,999,984 / 区块 ±1,874,999）。<br>"
                 + "现在搜索采用达标即停：找到满足目标边长的正方形就立即输出。<br>只有目标始终无解时才会扫完整个范围；"
@@ -1055,10 +1055,10 @@ final class FinderFrame extends JFrame {
         String goal = wanted + " × " + wanted;
         if (turbo) {
             setStatus(veryLarge
-                ? "超大范围低内存流式搜索中…寻找 " + goal + " 目标（中心列预筛），找到即停，可随时停止"
+                ? "超大范围多线程分带搜索中…寻找 " + goal + " 目标（中心列预筛），找到即停，可随时停止"
                 : "极速预筛中…寻找 " + goal + " 目标（仅中心列预筛），找到即停，可随时停止", Theme.TEXT_SOFT);
         } else if (veryLarge) {
-            setStatus("超大范围低内存流式搜索中…寻找 " + goal + " 目标，找到即停，可随时停止", Theme.TEXT_SOFT);
+            setStatus("超大范围多线程分带搜索中…寻找 " + goal + " 目标，找到即停，可随时停止", Theme.TEXT_SOFT);
         } else if (nether) {
             setStatus(large ? "地狱搜索中…寻找 " + goal + " 目标，找到即停，可随时停止"
                 : "正在搜索地狱群系 " + goal + " 目标，找到即停…", Theme.TEXT_SOFT);

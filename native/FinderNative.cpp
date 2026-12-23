@@ -12,6 +12,7 @@
 #include <limits>
 #include <new>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #define FINDER_EXPORT extern "C" __declspec(dllexport)
@@ -60,6 +61,11 @@ struct Finder {
     std::vector<uint8_t> good;
     std::vector<uint8_t> originalGood;
     std::vector<NativeResult> results;
+    // Chunks proven to fail at least one of the 16 strict biome columns during
+    // standard-mode candidate verification. They are excluded from later
+    // cheap-prefilter candidate searches (a square containing one cannot be
+    // valid in standard mode).
+    std::vector<std::pair<int32_t, int32_t>> targetPoison;
     int32_t status = -2; // -2 = not started
 };
 
@@ -310,20 +316,20 @@ FINDER_EXPORT int32_t finder_get_original_good(Finder* f, uint8_t* out)
 
 // Evaluates one chunk using the selected mode and updates the scan counters.
 static bool evaluateChunk(Finder* f, Generator* gen, int32_t bx, int32_t bz,
-                          int32_t columnLimit, int64_t* localLookups)
+                          int32_t columnLimit, int64_t* localLookups, bool countStats = true)
 {
     for (int ci = 0; ci < columnLimit; ++ci) {
         const auto& c = kColOrder[ci];
         int32_t x4 = bx * 4 + c[0];
         int32_t z4 = bz * 4 + c[1];
-        f->columnsTested.fetch_add(1, std::memory_order_relaxed);
+        if (countStats) f->columnsTested.fetch_add(1, std::memory_order_relaxed);
         bool cg = f->dimension == 1
             ? columnGoodNether(&gen->nn, f->allowed, x4, z4, localLookups)
             : columnGoodFast(&gen->bn, f->allowed, x4, z4, nullptr, localLookups);
-        if (cg) f->fullColumns.fetch_add(1, std::memory_order_relaxed);
+        if (cg && countStats) f->fullColumns.fetch_add(1, std::memory_order_relaxed);
         if (!cg) return false;
     }
-    f->goodChunks.fetch_add(1, std::memory_order_relaxed);
+    if (countStats) f->goodChunks.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -443,6 +449,13 @@ static int32_t runStreaming(Finder* f)
 
 static inline bool insideSelected(const Finder* f, int32_t x, int32_t z)
 {
+    if (!f->targetPoison.empty()) {
+        int32_t wx = f->minChunkX + x;
+        int32_t wz = f->minChunkZ + z;
+        for (const auto& p : f->targetPoison) {
+            if (p.first == wx && p.second == wz) return true;
+        }
+    }
     for (const NativeResult& r : f->results) {
         int32_t rx = r.chunkX - f->minChunkX;
         int32_t rz = r.chunkZ - f->minChunkZ;
@@ -655,6 +668,175 @@ static int32_t runTargetStreaming(Finder* f)
     return f->status;
 }
 
+// ---------------------------------------------------------------------------
+// Exact standard-mode acceleration: cheap 1-column candidate search, then full
+// 16-column verification. Any candidate whose chunk fails a strict column is
+// poisoned (that chunk can never belong to a strict target square); the cheap
+// search runs again avoiding it. This is equivalent to searching the strict
+// 16-column good grid directly, but normally avoids evaluating 15 extra columns
+// for the vast majority of chunks. In the common case the first candidate is
+// valid, so strict mode runs at near centre-column speed plus one small
+// verification pass.
+// ---------------------------------------------------------------------------
+
+static bool findOneTargetCheap(Finder* f, int32_t& outX, int32_t& outZ)
+{
+    const int32_t W = f->width;
+    const int32_t H = f->height;
+    const int32_t T = f->targetSide;
+    const size_t dpBytes = (size_t)(W + 1) * sizeof(int32_t) * 2;
+    int maxByMemory = (int)std::max<size_t>(1, TARGET_DP_MEMORY_BUDGET / std::max<size_t>(1, dpBytes));
+    int nt = std::max(1, std::min(f->threads, std::min(H, maxByMemory)));
+    std::atomic<bool> hit{false};
+    int32_t hitX = 0, hitZ = 0;
+
+    auto worker = [&](int ti) {
+        int32_t bandStart = (int32_t)((int64_t)ti * H / nt);
+        int32_t bandEnd = (int32_t)((int64_t)(ti + 1) * H / nt);
+        if (bandStart >= bandEnd) return;
+        int32_t scanEnd = std::min<int32_t>(H, bandEnd + T - 1);
+        std::vector<int32_t> prev((size_t)W + 1, 0), cur((size_t)W + 1, 0);
+        Generator gen;
+        bool genReady = false;
+        int64_t localLookups = 0;
+        for (int32_t z = bandStart; z < scanEnd; ++z) {
+            if ((z & 31) == 0) {
+                if (f->cancelled.load(std::memory_order_relaxed) || hit.load(std::memory_order_relaxed)) return;
+            }
+            cur[0] = 0;
+            int32_t localDone = 0;
+            for (int32_t x = 0; x < W; ++x) {
+                if ((x & 1023) == 0) {
+                    if (f->cancelled.load(std::memory_order_relaxed) || hit.load(std::memory_order_relaxed)) return;
+                }
+                localDone++;
+                bool good = !insideSelected(f, x, z);
+                if (good) {
+                    bool needGen = !f->allAllowed || (f->slimeFree && f->dimension == 0);
+                    if (needGen && !genReady) {
+                        setupGenerator(&gen, MC_26_3, 0);
+                        applySeed(&gen, f->dimension == 1 ? DIM_NETHER : DIM_OVERWORLD, f->seed);
+                        genReady = true;
+                    }
+                    // One interior column: any strict 16-column-good square is
+                    // also good under this necessary condition.
+                    good = targetChunkGood(f, &gen, f->minChunkX + x, f->minChunkZ + z, 1, &localLookups);
+                }
+                if (good) {
+                    int32_t v = 1 + std::min(prev[(size_t)x + 1], std::min(cur[(size_t)x], prev[(size_t)x]));
+                    if (v > T) v = T;
+                    cur[(size_t)x + 1] = v;
+                    if (v >= T) {
+                        int32_t topX = x - T + 1;
+                        int32_t topZ = z - T + 1;
+                        if (topZ >= bandStart && topZ < bandEnd) {
+                            if (!hit.exchange(true, std::memory_order_relaxed)) {
+                                hitX = topX;
+                                hitZ = topZ;
+                            }
+                            f->doneInPass.fetch_add(localDone, std::memory_order_relaxed);
+                            f->lookups.fetch_add(localLookups, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                } else {
+                    cur[(size_t)x + 1] = 0;
+                }
+            }
+            prev.swap(cur);
+            f->doneInPass.fetch_add(localDone, std::memory_order_relaxed);
+        }
+        f->lookups.fetch_add(localLookups, std::memory_order_relaxed);
+    };
+
+    std::vector<std::thread> pool;
+    pool.reserve((size_t)nt - 1);
+    for (int i = 1; i < nt; ++i) {
+        try { pool.emplace_back(worker, i); } catch (...) { break; }
+    }
+    worker(0);
+    for (auto& th : pool) th.join();
+    if (hit.load(std::memory_order_relaxed)) {
+        outX = hitX;
+        outZ = hitZ;
+        return true;
+    }
+    return false;
+}
+
+// Full strict verification of one T x T candidate. Returns true only when all
+// T*T chunks pass all 16 biome columns. On failure, every failing chunk is
+// appended to `bad` so one iteration can exclude all of them.
+static bool verifyTargetCandidate(Finder* f, int32_t topX, int32_t topZ,
+                                  std::vector<std::pair<int32_t, int32_t>>& bad)
+{
+    const int32_t T = f->targetSide;
+    Generator gen;
+    setupGenerator(&gen, MC_26_3, 0);
+    applySeed(&gen, f->dimension == 1 ? DIM_NETHER : DIM_OVERWORLD, f->seed);
+    int64_t localLookups = 0;
+    bad.clear();
+    for (int32_t dz = 0; dz < T; ++dz) {
+        if ((dz & 3) == 0 && f->cancelled.load(std::memory_order_relaxed)) return false;
+        for (int32_t dx = 0; dx < T; ++dx) {
+            int32_t bx = f->minChunkX + topX + dx;
+            int32_t bz = f->minChunkZ + topZ + dz;
+            if (!evaluateChunk(f, &gen, bx, bz, 16, &localLookups, false)) {
+                bad.emplace_back(bx, bz);
+            }
+        }
+    }
+    f->lookups.fetch_add(localLookups, std::memory_order_relaxed);
+    return bad.empty();
+}
+
+static int32_t runTargetExact(Finder* f)
+{
+    const int32_t T = f->targetSide;
+    for (int32_t rank = 0; rank < f->topK; ++rank) {
+        f->streamPass.store(rank, std::memory_order_relaxed);
+        f->doneInPass.store(0, std::memory_order_relaxed);
+        for (;;) {
+            if (f->cancelled.load(std::memory_order_relaxed)) {
+                f->status = 1;
+                return f->status;
+            }
+            int32_t hx = 0, hz = 0;
+            if (!findOneTargetCheap(f, hx, hz)) {
+                if (f->cancelled.load(std::memory_order_relaxed)) {
+                    f->status = 1;
+                    return f->status;
+                }
+                f->done.store(f->total, std::memory_order_relaxed);
+                f->status = 0;
+                return f->status;
+            }
+            std::vector<std::pair<int32_t, int32_t>> bad;
+            bool valid = verifyTargetCandidate(f, hx, hz, bad);
+            if (f->cancelled.load(std::memory_order_relaxed)) {
+                f->status = 1;
+                return f->status;
+            }
+            if (valid) {
+                f->results.push_back(makeResult(f, hx, hz, T));
+                f->doneInPass.store(f->total, std::memory_order_relaxed);
+                break;
+            }
+            // A failed chunk is strictly bad. Never consider it again.
+            for (const auto& p : bad) {
+                bool known = false;
+                for (const auto& old : f->targetPoison) {
+                    if (old.first == p.first && old.second == p.second) { known = true; break; }
+                }
+                if (!known) f->targetPoison.push_back(p);
+            }
+        }
+    }
+    f->done.store(f->total, std::memory_order_relaxed);
+    f->status = 0;
+    return f->status;
+}
+
 static int32_t runTarget(Finder* f)
 {
     if (f->targetSide > f->width || f->targetSide > f->height) {
@@ -662,7 +844,12 @@ static int32_t runTarget(Finder* f)
         f->status = 0;
         return f->status;
     }
-    return f->streaming ? runTargetStreaming(f) : runTargetMemory(f);
+    // Standard mode uses the exact cheap-candidate + full-verification path.
+    // Turbo / explicitly reduced-column test modes keep the direct approximate
+    // band search. Neither allocates a per-chunk grid: the legacy 128M-chunk
+    // threshold must not send target searches to the single-threaded fallback.
+    if (f->searchMode == 0) return runTargetExact(f);
+    return runTargetMemory(f);
 }
 
 FINDER_EXPORT int32_t finder_run(Finder* f)
